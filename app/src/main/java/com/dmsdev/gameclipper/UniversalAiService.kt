@@ -86,6 +86,28 @@ class UniversalAiService(context: Context) {
         }
     }
 
+    suspend fun listModels(url: String, key: String): List<String> = withContext(Dispatchers.IO) {
+        val connection = URL(url.trim().trimEnd('/') + "/models").openConnection() as HttpURLConnection
+        try {
+            connection.connectTimeout = 20_000
+            connection.readTimeout = 30_000
+            if (key.isNotEmpty()) connection.setRequestProperty("Authorization", "Bearer $key")
+            check(connection.responseCode in 200..299) { "HTTP ${connection.responseCode}" }
+            val data = JSONObject(connection.inputStream.bufferedReader().use { it.readText() }).getJSONArray("data")
+            val openRouter = url.contains("openrouter.ai")
+            (0 until data.length()).map { data.getJSONObject(it) }.filter { item ->
+                if (!openRouter) return@filter true
+                val price = item.optJSONObject("pricing")
+                val output = item.optJSONObject("architecture")?.optJSONArray("output_modalities")
+                price?.optString("prompt")?.toDoubleOrNull() == 0.0 &&
+                    price.optString("completion").toDoubleOrNull() == 0.0 &&
+                    (output == null || (output.length() == 1 && output.optString(0) == "text"))
+            }.map { it.getString("id") }.sortedWith(compareBy({ it != "openrouter/free" }, { it }))
+        } finally {
+            connection.disconnect()
+        }
+    }
+
     suspend fun askPrompt(
         context: Context,
         userPrompt: String,
@@ -158,6 +180,6 @@ class UniversalAiService(context: Context) {
 
     companion object {
         const val DEFAULT_BASE_URL = "https://openrouter.ai/api/v1"
-        const val DEFAULT_MODEL = "google/gemini-2.5-flash"
+        const val DEFAULT_MODEL = "openrouter/free"
     }
 }

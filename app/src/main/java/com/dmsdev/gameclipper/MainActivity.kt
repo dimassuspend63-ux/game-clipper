@@ -28,6 +28,7 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
@@ -348,7 +349,9 @@ class MainActivity : AppCompatActivity() {
         c.add(text("Mesin AI", 24f), 0)
         val base = input("Base URL", ai.baseUrl)
         val keys = input("API Key, satu per baris", ai.apiKey, 3)
-        val model = input("Model ID", ai.modelId)
+        val model = input("Ketuk untuk pilih model", ai.modelId)
+        model.isFocusable = false
+        model.setOnClickListener { pickModel(base, keys, model) }
         val cobalt = input("Cobalt Downloader URL", ai.cobaltUrl)
         fun preset(url: String, id: String) {
             base.setText(url)
@@ -383,6 +386,26 @@ class MainActivity : AppCompatActivity() {
         })
         c.add(result)
         return c
+    }
+
+    private fun pickModel(base: EditText, keys: EditText, model: EditText) {
+        val url = base.text.toString()
+        val key = keys.text.toString().split('\n', ',').map { it.trim() }.firstOrNull { it.isNotEmpty() } ?: ""
+        toast("Mengambil daftar model...")
+        lifecycleScope.launch {
+            try {
+                val models = ai.listModels(url, key)
+                if (models.isEmpty()) return@launch toast("Daftar model kosong")
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle(if (url.contains("openrouter.ai")) "Model gratis" else "Pilih model")
+                    .setItems(models.toTypedArray()) { _, i -> model.setText(models[i]) }
+                    .show()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                toast("Gagal ambil model: ${e.message}")
+            }
+        }
     }
 
     private fun updateBadge() {
