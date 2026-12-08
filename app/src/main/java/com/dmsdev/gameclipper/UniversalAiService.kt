@@ -1,162 +1,149 @@
 package com.dmsdev.gameclipper
 
 import android.content.Context
-import org.json.JSONArray
-import org.json.JSONObject
-import java.io.BufferedReader
-import java.io.InputStreamReader
-import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
 
-data class AiAnalysisResult(
-    val segments: List<HighlightSegment>,
-    val statusNote: String
-)
+data class AiResult(val segments: List<HighlightSegment>, val usedAi: Boolean, val message: String)
 
-object UniversalAiService {
+class UniversalAiService(context: Context) {
 
-    private const val PREFS_NAME = "game_clipper_ai_prefs"
+    private val prefs = context.getSharedPreferences("universal_ai", Context.MODE_PRIVATE)
 
-    fun saveConfig(context: Context, baseUrl: String, apiKey: String, modelId: String, gameName: String) {
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
-            .putString("base_url", baseUrl.trim())
-            .putString("api_key", apiKey.trim())
-            .putString("model_id", modelId.trim())
-            .putString("game_name", gameName.trim())
-            .apply()
+    var baseUrl: String
+        get() = prefs.getString("baseUrl", DEFAULT_BASE_URL) ?: DEFAULT_BASE_URL
+        set(value) = prefs.edit().putString("baseUrl", value.trim()).apply()
+
+    var apiKey: String
+        get() = prefs.getString("apiKey", "") ?: ""
+        set(value) = prefs.edit().putString("apiKey", value.trim()).apply()
+
+    var modelId: String
+        get() = prefs.getString("modelId", DEFAULT_MODEL) ?: DEFAULT_MODEL
+        set(value) = prefs.edit().putString("modelId", value.trim()).apply()
+
+    var gameName: String
+        get() = prefs.getString("gameName", "Mobile Legends") ?: "Mobile Legends"
+        set(value) = prefs.edit().putString("gameName", value.trim()).apply()
+
+    var watermarkText: String
+        get() = prefs.getString("watermarkText", "@DMSdev") ?: "@DMSdev"
+        set(value) = prefs.edit().putString("watermarkText", value.trim()).apply()
+
+    fun keys(): List<String> = apiKey.split('\n', ',').map { it.trim() }.filter { it.isNotEmpty() }
+
+    private fun isLocal(): Boolean =
+        listOf("://localhost", "://127.0.0.1", "://10.", "://192.168.").any { baseUrl.contains(it) }
+
+    fun isConfigured(): Boolean = keys().isNotEmpty() || isLocal()
+
+    private fun defaultCaption(): String {
+        val tags = when (gameName) {
+            "Mobile Legends" -> "#mobilelegends #mlbb #mlbbindonesia"
+            "Free Fire" -> "#freefire #ff #freefireindonesia"
+            "PUBG Mobile" -> "#pubgmobile #pubg #pubgmindonesia"
+            "Honor of Kings" -> "#honorofkings #hok #hokindonesia"
+            else -> "#game #gaming"
+        }
+        return "momennya dapet nih 🔥 $tags #fyp"
     }
 
-    fun getBaseUrl(context: Context): String =
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getString("base_url", "https://openrouter.ai/api/v1") ?: "https://openrouter.ai/api/v1"
-
-    fun getApiKey(context: Context): String =
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getString("api_key", "") ?: ""
-
-    fun getModelId(context: Context): String =
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getString("model_id", "google/gemini-2.5-flash") ?: "google/gemini-2.5-flash"
-
-    fun getGameName(context: Context): String =
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getString("game_name", "Mobile Legends") ?: "Mobile Legends"
-
-    fun refineWithAi(context: Context, candidates: List<HighlightSegment>): AiAnalysisResult {
-        if (candidates.isEmpty()) {
-            return AiAnalysisResult(emptyList(), "Tidak ada segmen ditemukan.")
+    suspend fun enhance(segments: List<HighlightSegment>): AiResult = withContext(Dispatchers.IO) {
+        val local = segments.map { it.copy(caption = it.caption.ifBlank { defaultCaption() }) }
+        if (!isConfigured()) return@withContext AiResult(local, false, "API key kosong, pakai mode lokal")
+        val candidates = keys().ifEmpty { listOf("") }
+        var lastError = "tidak diketahui"
+        for ((number, key) in candidates.withIndex()) {
+            ensureActive()
+            try {
+                val merged = parse(request(key, local), local)
+                return@withContext AiResult(merged, true, "AI berhasil (key ${number + 1}/${candidates.size})")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                lastError = e.message ?: e.javaClass.simpleName
+            }
         }
+        AiResult(local, false, "AI gagal ($lastError), pakai mode lokal")
+    }
 
-        val rawUrl = getBaseUrl(context)
-        val apiKey = getApiKey(context)
-        val modelId = getModelId(context)
-        val gameName = getGameName(context)
-
-        val isLocal = rawUrl.contains("127.0.0.1") || rawUrl.contains("localhost")
-        if (apiKey.isBlank() && !isLocal) {
-            return AiAnalysisResult(
-                candidates,
-                "Mode Lokal (API Key kosong — memakai skor audio gameplay)"
+    private fun request(key: String, segments: List<HighlightSegment>): String {
+        val list = JSONArray()
+        segments.forEachIndexed { index, s ->
+            list.put(
+                JSONObject()
+                    .put("index", index)
+                    .put("startSec", s.startMs / 1000)
+                    .put("endSec", s.endMs / 1000)
+                    .put("audioScore", s.score)
             )
         }
-
-        return try {
-            val cleanBase = rawUrl.trimEnd('/')
-            val endpoint = if (cleanBase.endsWith("/chat/completions")) cleanBase else "$cleanBase/chat/completions"
-
-            val candidateDesc = buildString {
-                candidates.forEachIndexed { idx, seg ->
-                    append("[$idx] ${formatTime(seg.startMs)} - ${formatTime(seg.endMs)} (skor audio: ${seg.score}/100)\n")
-                }
-            }
-
-            val prompt = """
-                Kamu adalah editor klip gaming viral TikTok/Shorts untuk game $gameName.
-                Berikut kandidat timestamp momen dengan intensitas audio tinggi:
-                $candidateDesc
-                Tugasmu:
-                1. Pilih & urutkan segmen terbaik (boleh semua) untuk dijadikan klip pendek.
-                2. Buat judul hook singkat bahasa Indonesia yang memancing penonton (maksimal 8 kata) dan alasan singkatnya.
-                Balas HANYA JSON valid tanpa markdown dengan format:
-                {"clips":[{"index":0,"title":"Judul Hook Viral","reason":"Alasan singkat","score":95}]}
-            """.trimIndent()
-
-            val msgObj = JSONObject().apply {
-                put("role", "user")
-                put("content", prompt)
-            }
-            val bodyJson = JSONObject().apply {
-                put("model", modelId)
-                put("messages", JSONArray().put(msgObj))
-                put("temperature", 0.7)
-            }
-
-            val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
-                connectTimeout = 15_000
-                readTimeout = 30_000
-                doOutput = true
-                setRequestProperty("Content-Type", "application/json")
-                if (apiKey.isNotBlank()) {
-                    setRequestProperty("Authorization", "Bearer $apiKey")
-                }
-            }
-
-            OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(bodyJson.toString()) }
-
-            val code = conn.responseCode
-            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val responseText = BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { it.readText() }
-
-            if (code !in 200..299) {
-                return AiAnalysisResult(candidates, "Fallback Lokal (HTTP $code dari API)")
-            }
-
-            val root = JSONObject(responseText)
-            var content = root.getJSONArray("choices")
-                .getJSONObject(0)
-                .getJSONObject("message")
-                .getString("content")
-                .trim()
-
-            if (content.startsWith("```")) {
-                content = content.removePrefix("```json").removePrefix("```").removeSuffix("```").trim()
-            }
-
-            val parsed = JSONObject(content)
-            val clipsArr = parsed.getJSONArray("clips")
-            val refined = mutableListOf<HighlightSegment>()
-
-            for (i in 0 until clipsArr.length()) {
-                val item = clipsArr.getJSONObject(i)
-                val idx = item.optInt("index", -1)
-                if (idx in candidates.indices) {
-                    val base = candidates[idx]
-                    refined.add(
-                        base.copy(
-                            title = item.optString("title", base.title),
-                            reason = item.optString("reason", base.reason),
-                            score = item.optInt("score", base.score).coerceIn(1, 100)
-                        )
-                    )
-                }
-            }
-
-            if (refined.isEmpty()) {
-                AiAnalysisResult(candidates, "Fallback Lokal (Format JSON AI tidak sesuai)")
-            } else {
-                AiAnalysisResult(refined, "Berhasil dianalisis oleh AI ($modelId)")
-            }
-        } catch (e: Exception) {
-            AiAnalysisResult(candidates, "Fallback Lokal (${e.javaClass.simpleName})")
+        val system = "Kamu editor konten TikTok gaming Indonesia. Kamu hanya menerima data lonjakan audio, " +
+            "tidak melihat video, jadi jangan mengarang jenis kill atau kejadian spesifik. " +
+            "Balas hanya JSON valid tanpa markdown dengan format " +
+            "{\"clips\":[{\"index\":0,\"title\":\"maks 8 kata\",\"reason\":\"singkat\",\"score\":80,\"caption\":\"caption santai + hashtag\"}]}"
+        val user = "Game: $gameName. Buat judul hook, alasan, skor 1-100, dan caption berhashtag FYP untuk klip ini: $list"
+        val body = JSONObject()
+            .put("model", modelId)
+            .put("temperature", 0.8)
+            .put(
+                "messages",
+                JSONArray()
+                    .put(JSONObject().put("role", "system").put("content", system))
+                    .put(JSONObject().put("role", "user").put("content", user))
+            )
+        val connection = URL(baseUrl.trimEnd('/') + "/chat/completions").openConnection() as HttpURLConnection
+        try {
+            connection.requestMethod = "POST"
+            connection.connectTimeout = 20_000
+            connection.readTimeout = 60_000
+            connection.doOutput = true
+            connection.setRequestProperty("Content-Type", "application/json")
+            connection.setRequestProperty("X-Title", "DMSdev Game Clipper")
+            if (key.isNotEmpty()) connection.setRequestProperty("Authorization", "Bearer $key")
+            connection.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+            val code = connection.responseCode
+            if (code !in 200..299) throw IllegalStateException("HTTP $code")
+            val text = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            return JSONObject(text).getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content")
+        } finally {
+            connection.disconnect()
         }
     }
 
-    fun formatTime(ms: Long): String {
-        val totalSec = ms / 1000L
-        val m = totalSec / 60L
-        val s = totalSec % 60L
-        return String.format("%02d:%02d", m, s)
+    private fun parse(content: String, segments: List<HighlightSegment>): List<HighlightSegment> {
+        val from = content.indexOf('{')
+        val to = content.lastIndexOf('}')
+        require(from >= 0 && to > from) { "Respons AI bukan JSON" }
+        val clips = JSONObject(content.substring(from, to + 1)).getJSONArray("clips")
+        val result = segments.toMutableList()
+        var applied = 0
+        for (i in 0 until clips.length()) {
+            val item = clips.optJSONObject(i) ?: continue
+            val index = item.optInt("index", -1)
+            if (index !in result.indices) continue
+            val old = result[index]
+            val title = item.optString("title").trim().split(Regex("\\s+")).take(8).joinToString(" ")
+            result[index] = old.copy(
+                title = title.ifBlank { old.title },
+                reason = item.optString("reason").ifBlank { old.reason },
+                score = item.optInt("score", old.score).coerceIn(1, 100),
+                caption = item.optString("caption").ifBlank { old.caption }
+            )
+            applied++
+        }
+        require(applied > 0) { "Respons AI kosong" }
+        return result
+    }
+
+    companion object {
+        const val DEFAULT_BASE_URL = "https://openrouter.ai/api/v1"
+        const val DEFAULT_MODEL = "google/gemini-2.5-flash"
     }
 }

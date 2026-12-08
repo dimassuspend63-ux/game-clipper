@@ -1,1056 +1,581 @@
 package com.dmsdev.gameclipper
 
-import android.animation.ValueAnimator
+import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ContentUris
+import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
 import android.graphics.Color
-import android.graphics.RenderEffect
-import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
-import android.graphics.drawable.LayerDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.os.Environment
 import android.provider.MediaStore
 import android.text.InputType
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
-import android.view.animation.DecelerateInterpolator
-import android.view.animation.OvershootInterpolator
-import android.widget.ArrayAdapter
-import android.widget.Button
+import android.view.WindowManager
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
-import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
+import java.util.Locale
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
 
-    private var selectedVideoUri: Uri? = null
+    private lateinit var ai: UniversalAiService
+    private lateinit var detector: AudioHighlightDetector
+    private lateinit var engine: VideoClipperEngine
+
+    private val accent = Color.parseColor("#4DE1FF")
+    private val muted = Color.parseColor("#8B95A7")
+    private val obsidian = Color.parseColor("#05070B")
+    private val tabNames = listOf("Studio", "Klip", "Mesin AI")
+
+    private var videoUri: Uri? = null
+    private var videoDurationMs = 0L
+    private var clipDurationSec = 30
+    private var busy = false
+    private var segments = mutableListOf<HighlightSegment>()
     private var currentTab = 0
-    private var isSidebarOpen = false
 
-    private lateinit var tvVideoInfo: TextView
-    private lateinit var tvStatus: TextView
-    private lateinit var tvAiBadge: TextView
-    private lateinit var tvSidebarAiStatus: TextView
+    private lateinit var badge: TextView
+    private lateinit var videoLabel: TextView
+    private lateinit var statusText: TextView
     private lateinit var progressBar: ProgressBar
-    private lateinit var clipsContainer: LinearLayout
-    private lateinit var savedClipsContainer: LinearLayout
+    private lateinit var watermarkInput: EditText
+    private lateinit var clipContainer: LinearLayout
+    private lateinit var savedContainer: LinearLayout
+    private lateinit var pages: List<ScrollView>
+    private lateinit var navItems: List<TextView>
+    private lateinit var navBar: FrameLayout
+    private lateinit var indicator: View
+    private lateinit var scrim: View
+    private lateinit var sidebar: LinearLayout
+    private lateinit var backCallback: OnBackPressedCallback
 
-    private lateinit var pageStudio: ScrollView
-    private lateinit var pageGallery: ScrollView
-    private lateinit var pageAi: ScrollView
-
-    private lateinit var navPillIndicator: View
-    private val navTabViews = mutableListOf<LinearLayout>()
-    private val navTabLabels = mutableListOf<TextView>()
-    private val sidebarItemViews = mutableListOf<LinearLayout>()
-
-    private lateinit var sidebarOverlay: View
-    private lateinit var sidebarPanel: LinearLayout
-
-    private lateinit var etBaseUrl: EditText
-    private lateinit var etApiKey: EditText
-    private lateinit var etModelId: EditText
-    private lateinit var spinnerGame: Spinner
-    private lateinit var spinnerDuration: Spinner
-
-    private val gamesList = listOf("Mobile Legends", "PUBG Mobile", "Free Fire", "Game Umum")
-    private val durationOptions = listOf(15, 30, 45)
-
-    // Palet Obsidian Dark + Liquid Glass
-    private val colObsidian = Color.parseColor("#05070B")
-    private val colCardGlass = Color.parseColor("#B80C121E")
-    private val colGlassDeep = Color.parseColor("#D9090E18")
-    private val colCyanGlow = Color.parseColor("#38BDF8")
-    private val colBlueAccent = Color.parseColor("#2563EB")
-    private val colGreenAccent = Color.parseColor("#16A34A")
-    private val colTextPrimary = Color.parseColor("#F8FAFC")
-    private val colTextMuted = Color.parseColor("#94A3B8")
-
-    private val pickVideoLauncher = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-        if (uri != null) {
-            selectedVideoUri = uri
-            tvVideoInfo.text = "Video siap diproses:\n${uri.lastPathSegment ?: uri.toString()}"
-            tvStatus.text = "Status: Siap dianalisis. Ketuk 'Analisis Momen'."
+    private val picker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null && !busy) {
+            runCatching {
+                contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            videoUri = uri
+            videoDurationMs = detector.readDurationMs(uri)
+            segments.clear()
+            renderCards()
+            videoLabel.text = "Video terpilih • ${time(videoDurationMs)}"
+            statusText.text = "Siap dianalisis"
         }
+    }
+
+    private val storagePermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        toast(if (granted) "Izin diberikan, tekan render lagi" else "Izin penyimpanan ditolak")
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-
-        // Full Edge-to-Edge Obsidian Dark (hilangkan bar ungu terang sistem)
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        ai = UniversalAiService(this)
+        detector = AudioHighlightDetector(applicationContext)
+        engine = VideoClipperEngine(applicationContext)
+        supportActionBar?.hide()
         WindowCompat.setDecorFitsSystemWindows(window, false)
         @Suppress("DEPRECATION")
         window.statusBarColor = Color.TRANSPARENT
         @Suppress("DEPRECATION")
         window.navigationBarColor = Color.TRANSPARENT
-        WindowInsetsControllerCompat(window, window.decorView).apply {
+        WindowCompat.getInsetsController(window, window.decorView).apply {
             isAppearanceLightStatusBars = false
             isAppearanceLightNavigationBars = false
         }
-
-        val rootFrame = FrameLayout(this).apply {
-            setBackgroundColor(colObsidian)
+        buildUi()
+        backCallback = object : OnBackPressedCallback(false) {
+            override fun handleOnBackPressed() = closeSidebar()
         }
-
-        // Glow ambient halus di latar belakang agar efek liquid glass terlihat hidup
-        val ambientGlow = View(this).apply {
-            background = GradientDrawable(
-                GradientDrawable.Orientation.TOP_BOTTOM,
-                intArrayOf(
-                    Color.parseColor("#221D4ED8"),
-                    Color.parseColor("#0C38BDF8"),
-                    Color.TRANSPARENT
-                )
-            )
-        }
-        rootFrame.addView(ambientGlow, FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.MATCH_PARENT,
-            dp(280)
-        ))
-
-        // Main Vertical Container (Top Glass Bar + Content Pages)
-        val mainColumn = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-        }
-        rootFrame.addView(mainColumn, FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.MATCH_PARENT,
-            FrameLayout.LayoutParams.MATCH_PARENT
-        ))
-
-        // 1. TOP LIQUID GLASS HEADER
-        val topBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(16), dp(12), dp(16), dp(12))
-            background = createLiquidGlassDrawable(
-                fillColor = Color.parseColor("#CC080C14"),
-                cornerRadiusDp = 0f,
-                topRimColor = Color.TRANSPARENT,
-                bottomRimColor = Color.parseColor("#2EFFFFFF")
-            )
-        }
-
-        val btnMenu = TextView(this).apply {
-            text = "☰"
-            textSize = 18f
-            gravity = Gravity.CENTER
-            setTextColor(colTextPrimary)
-            background = createLiquidGlassDrawable(
-                fillColor = Color.parseColor("#331E293B"),
-                cornerRadiusDp = 12f
-            )
-            setOnClickListener { toggleSidebar(true) }
-        }
-        topBar.addView(btnMenu, LinearLayout.LayoutParams(dp(42), dp(42)))
-
-        val titleStack = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), 0, dp(8), 0)
-        }
-        titleStack.addView(TextView(this).apply {
-            text = "DMSdev Clipper"
-            textSize = 18f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(colTextPrimary)
-        })
-        titleStack.addView(TextView(this).apply {
-            text = "Liquid Glass Studio • 9:16"
-            textSize = 11f
-            setTextColor(colTextMuted)
-        })
-        topBar.addView(titleStack, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-
-        tvAiBadge = TextView(this).apply {
-            textSize = 11f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(colCyanGlow)
-            setPadding(dp(10), dp(6), dp(10), dp(6))
-            background = createLiquidGlassDrawable(
-                fillColor = Color.parseColor("#2438BDF8"),
-                cornerRadiusDp = 20f,
-                topRimColor = Color.parseColor("#6638BDF8"),
-                bottomRimColor = Color.parseColor("#2238BDF8")
-            )
-            setOnClickListener { switchTab(2) }
-        }
-        topBar.addView(tvAiBadge)
-        mainColumn.addView(topBar)
-
-        // 2. PAGES CONTAINER (Studio / Klip / Mesin AI)
-        val pagesHolder = FrameLayout(this)
-        mainColumn.addView(pagesHolder, LinearLayout.LayoutParams(
-            FrameLayout.LayoutParams.MATCH_PARENT,
-            0,
-            1f
-        ))
-
-        pageStudio = buildStudioPage()
-        pageGallery = buildGalleryPage()
-        pageAi = buildAiPage()
-
-        pagesHolder.addView(pageStudio)
-        pagesHolder.addView(pageGallery)
-        pagesHolder.addView(pageAi)
-
-        // 3. FLOATING LIQUID GLASS BOTTOM NAVBAR
-        val bottomNavWrapper = FrameLayout(this).apply {
-            setPadding(dp(18), dp(8), dp(18), dp(14))
-        }
-
-        val navGlassShell = FrameLayout(this).apply {
-            background = createLiquidGlassDrawable(
-                fillColor = colGlassDeep,
-                cornerRadiusDp = 28f,
-                topRimColor = Color.parseColor("#66FFFFFF"),
-                bottomRimColor = Color.parseColor("#2638BDF8")
-            )
-            elevation = dp(12).toFloat()
-        }
-
-        // Layer blur backdrop khusus Android 12+ (Nubia Neo 2 5G)
-        val navBlurLayer = View(this).apply {
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#AA0B1220"))
-                cornerRadius = dp(28).toFloat()
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                setRenderEffect(RenderEffect.createBlurEffect(24f, 24f, Shader.TileMode.CLAMP))
-            }
-        }
-        navGlassShell.addView(navBlurLayer, FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.MATCH_PARENT,
-            dp(62)
-        ))
-
-        // Kapsul aktif Liquid Glass yang meluncur saat tab diklik
-        navPillIndicator = View(this).apply {
-            background = createLiquidGlassDrawable(
-                fillColor = Color.parseColor("#3838BDF8"),
-                cornerRadiusDp = 22f,
-                topRimColor = Color.parseColor("#99FFFFFF"),
-                bottomRimColor = Color.parseColor("#4438BDF8")
-            )
-        }
-        val pillParams = FrameLayout.LayoutParams(dp(96), dp(48)).apply {
-            gravity = Gravity.CENTER_VERTICAL or Gravity.START
-            marginStart = dp(7)
-        }
-        navGlassShell.addView(navPillIndicator, pillParams)
-
-        val navRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(6), dp(6), dp(6), dp(6))
-        }
-
-        val navItems = listOf(
-            "🎬" to "Studio",
-            "📁" to "Klip",
-            "⚡" to "Mesin AI"
-        )
-        navItems.forEachIndexed { idx, (icon, label) ->
-            val tabBtn = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                gravity = Gravity.CENTER
-                setPadding(dp(4), dp(4), dp(4), dp(4))
-                setOnClickListener { switchTab(idx) }
-            }
-            val tvIcon = TextView(this).apply {
-                text = icon
-                textSize = 15f
-                gravity = Gravity.CENTER
-            }
-            val tvLabel = TextView(this).apply {
-                text = label
-                textSize = 11f
-                gravity = Gravity.CENTER
-                setTypeface(null, Typeface.BOLD)
-                setTextColor(if (idx == 0) colTextPrimary else colTextMuted)
-            }
-            tabBtn.addView(tvIcon)
-            tabBtn.addView(tvLabel)
-            navTabViews.add(tabBtn)
-            navTabLabels.add(tvLabel)
-            navRow.addView(tabBtn, LinearLayout.LayoutParams(0, dp(50), 1f))
-        }
-
-        navGlassShell.addView(navRow, FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.MATCH_PARENT,
-            dp(62)
-        ))
-        bottomNavWrapper.addView(navGlassShell, FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.MATCH_PARENT,
-            dp(62)
-        ))
-
-        rootFrame.addView(bottomNavWrapper, FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.MATCH_PARENT,
-            FrameLayout.LayoutParams.WRAP_CONTENT,
-            Gravity.BOTTOM
-        ))
-
-        // 4. LIQUID GLASS SIDEBAR DRAWER + SCRIM OVERLAY
-        sidebarOverlay = View(this).apply {
-            setBackgroundColor(Color.parseColor("#B3020408"))
-            visibility = View.GONE
-            alpha = 0f
-            setOnClickListener { toggleSidebar(false) }
-        }
-        rootFrame.addView(sidebarOverlay, FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.MATCH_PARENT,
-            FrameLayout.LayoutParams.MATCH_PARENT
-        ))
-
-        sidebarPanel = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(18), dp(24), dp(18), dp(24))
-            background = createLiquidGlassDrawable(
-                fillColor = Color.parseColor("#E6070B14"),
-                cornerRadiusDp = 24f,
-                topRimColor = Color.parseColor("#55FFFFFF"),
-                bottomRimColor = Color.parseColor("#3338BDF8")
-            )
-            elevation = dp(20).toFloat()
-            visibility = View.GONE
-            translationX = -dp(290).toFloat()
-        }
-
-        val sbHeader = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, 0, dp(16))
-        }
-        val sbBrand = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-        }
-        sbBrand.addView(TextView(this).apply {
-            text = "DMSdev Studio"
-            textSize = 20f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(colTextPrimary)
-        })
-        sbBrand.addView(TextView(this).apply {
-            text = "Game Auto Clipper v1.2"
-            textSize = 12f
-            setTextColor(colCyanGlow)
-        })
-        sbHeader.addView(sbBrand, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-
-        val btnCloseSb = TextView(this).apply {
-            text = "✕"
-            textSize = 16f
-            gravity = Gravity.CENTER
-            setTextColor(colTextPrimary)
-            background = createLiquidGlassDrawable(Color.parseColor("#331E293B"), 12f)
-            setOnClickListener { toggleSidebar(false) }
-        }
-        sbHeader.addView(btnCloseSb, LinearLayout.LayoutParams(dp(38), dp(38)))
-        sidebarPanel.addView(sbHeader)
-
-        // Status Card di dalam Sidebar
-        val sbStatusCard = makeGlassCard(Color.parseColor("#221E293B"))
-        tvSidebarAiStatus = TextView(this).apply {
-            textSize = 12f
-            setTextColor(colTextPrimary)
-        }
-        sbStatusCard.addView(tvSidebarAiStatus)
-        sidebarPanel.addView(sbStatusCard)
-
-        sidebarPanel.addView(TextView(this).apply {
-            text = "NAVIGASI LIQUID GLASS"
-            textSize = 10f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(colTextMuted)
-            setPadding(dp(4), dp(18), 0, dp(8))
-        })
-
-        val sidebarEntries = listOf(
-            "🎬  Studio Pemotong Klip",
-            "📁  Galeri Hasil Render",
-            "⚡  Konfigurasi Universal AI"
-        )
-        sidebarEntries.forEachIndexed { idx, title ->
-            val itemRow = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(14), dp(13), dp(14), dp(13))
-                setOnClickListener {
-                    switchTab(idx)
-                    toggleSidebar(false)
-                }
-            }
-            val tv = TextView(this).apply {
-                text = title
-                textSize = 14f
-                setTypeface(null, Typeface.BOLD)
-                setTextColor(colTextPrimary)
-            }
-            itemRow.addView(tv)
-            sidebarItemViews.add(itemRow)
-            sidebarPanel.addView(itemRow, marginTopParams(dp(6)))
-        }
-
-        sidebarPanel.addView(View(this), LinearLayout.LayoutParams(
-            FrameLayout.LayoutParams.MATCH_PARENT, 0, 1f
-        ))
-
-        sidebarPanel.addView(TextView(this).apply {
-            text = "Render 9:16 Lokal • Hardware Media3\nBuilt by DMSdev"
-            textSize = 11f
-            setTextColor(colTextMuted)
-            setPadding(dp(4), dp(8), 0, 0)
-        })
-
-        val sbLayoutParams = FrameLayout.LayoutParams(
-            dp(275),
-            FrameLayout.LayoutParams.MATCH_PARENT,
-            Gravity.START
-        ).apply {
-            setMargins(dp(10), dp(10), 0, dp(10))
-        }
-        rootFrame.addView(sidebarPanel, sbLayoutParams)
-
-        // Atur Safe Area Insets (Status Bar & Navigation Gesture Bar)
-        ViewCompat.setOnApplyWindowInsetsListener(rootFrame) { _, insets ->
-            val sysBars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
-            topBar.setPadding(dp(16), sysBars.top + dp(10), dp(16), dp(12))
-            bottomNavWrapper.setPadding(dp(18), dp(8), dp(18), sysBars.bottom + dp(12))
-            sidebarPanel.setPadding(dp(18), sysBars.top + dp(18), dp(18), sysBars.bottom + dp(18))
-            insets
-        }
-
-        // Back button menutup sidebar dulu jika terbuka
-        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
-            override fun handleOnBackPressed() {
-                if (isSidebarOpen) {
-                    toggleSidebar(false)
-                } else if (currentTab != 0) {
-                    switchTab(0)
-                } else {
-                    isEnabled = false
-                    onBackPressedDispatcher.onBackPressed()
-                }
-            }
-        })
-
-        setContentView(rootFrame)
-        refreshAiBadges()
-        switchTab(0, animate = false)
+        onBackPressedDispatcher.addCallback(this, backCallback)
+        updateBadge()
+        selectTab(0)
     }
-
-    private fun buildStudioPage(): ScrollView {
-        val scroll = ScrollView(this).apply { isFillViewport = true }
-        val container = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(14), dp(16), dp(110))
-        }
-        scroll.addView(container)
-
-        val videoCard = makeGlassCard(colCardGlass)
-        tvVideoInfo = TextView(this).apply {
-            text = "Belum ada rekaman gameplay dipilih"
-            textSize = 14f
-            setTextColor(colTextPrimary)
-        }
-        videoCard.addView(tvVideoInfo)
-
-        val btnPick = makeGlassButton("1. Pilih Video Gameplay dari Galeri", colBlueAccent).apply {
-            setOnClickListener { pickVideoLauncher.launch("video/*") }
-        }
-        videoCard.addView(btnPick, marginTopParams(dp(12)))
-
-        val rowOpts = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(10), 0, 0)
-        }
-
-        val gameBox = FrameLayout(this).apply {
-            background = createLiquidGlassDrawable(Color.parseColor("#CC0D1422"), 12f)
-            setPadding(dp(6), dp(2), dp(6), dp(2))
-        }
-        spinnerGame = Spinner(this).apply {
-            adapter = createDarkSpinnerAdapter(gamesList)
-        }
-        val savedGameIdx = gamesList.indexOf(UniversalAiService.getGameName(this))
-        if (savedGameIdx >= 0) spinnerGame.setSelection(savedGameIdx)
-        gameBox.addView(spinnerGame)
-
-        val durBox = FrameLayout(this).apply {
-            background = createLiquidGlassDrawable(Color.parseColor("#CC0D1422"), 12f)
-            setPadding(dp(6), dp(2), dp(6), dp(2))
-        }
-        spinnerDuration = Spinner(this).apply {
-            adapter = createDarkSpinnerAdapter(durationOptions.map { "$it Detik" })
-            setSelection(1)
-        }
-        durBox.addView(spinnerDuration)
-
-        rowOpts.addView(gameBox, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.25f).apply {
-            marginEnd = dp(8)
-        })
-        rowOpts.addView(durBox, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        videoCard.addView(rowOpts)
-
-        val btnAnalyze = makeGlassButton("2. Analisis Momen (Audio + AI)", colGreenAccent).apply {
-            setOnClickListener { runAnalysis() }
-        }
-        videoCard.addView(btnAnalyze, marginTopParams(dp(12)))
-        container.addView(videoCard)
-
-        tvStatus = TextView(this).apply {
-            text = "Status: Menunggu rekaman gameplay..."
-            textSize = 13f
-            setTextColor(colCyanGlow)
-            setPadding(dp(4), dp(14), dp(4), dp(6))
-        }
-        container.addView(tvStatus)
-
-        progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
-            max = 100
-            progress = 0
-            visibility = View.GONE
-        }
-        container.addView(progressBar)
-
-        clipsContainer = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(0, dp(6), 0, 0)
-        }
-        container.addView(clipsContainer)
-
-        return scroll
-    }
-
-    private fun buildGalleryPage(): ScrollView {
-        val scroll = ScrollView(this).apply { isFillViewport = true }
-        val container = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(14), dp(16), dp(110))
-        }
-        scroll.addView(container)
-
-        val headerCard = makeGlassCard(colCardGlass)
-        headerCard.addView(TextView(this).apply {
-            text = "Galeri Klip Tersimpan"
-            textSize = 17f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(colTextPrimary)
-        })
-        headerCard.addView(TextView(this).apply {
-            text = "Lokasi: Movies/GameClipper (Format Vertikal 9:16)"
-            textSize = 12f
-            setTextColor(colTextMuted)
-            setPadding(0, dp(2), 0, dp(10))
-        })
-        val btnRefresh = makeGlassButton("Muat Ulang Daftar Klip", Color.parseColor("#1E293B")).apply {
-            setOnClickListener { loadSavedClips() }
-        }
-        headerCard.addView(btnRefresh)
-        container.addView(headerCard)
-
-        savedClipsContainer = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(0, dp(10), 0, 0)
-        }
-        container.addView(savedClipsContainer)
-
-        return scroll
-    }
-
-    private fun buildAiPage(): ScrollView {
-        val scroll = ScrollView(this).apply { isFillViewport = true }
-        val container = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(14), dp(16), dp(110))
-        }
-        scroll.addView(container)
-
-        val aiCard = makeGlassCard(colCardGlass)
-        aiCard.addView(TextView(this).apply {
-            text = "Universal AI Engine"
-            textSize = 17f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(colTextPrimary)
-        })
-        aiCard.addView(TextView(this).apply {
-            text = "Mendukung OpenRouter, Groq, OpenCode, atau server lokal. Kosongkan API Key untuk mode 100% offline."
-            textSize = 12f
-            setTextColor(colTextMuted)
-            setPadding(0, dp(4), 0, dp(12))
-        })
-
-        val presetRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val presets = listOf(
-            Triple("OpenRouter", "https://openrouter.ai/api/v1", "google/gemini-2.5-flash"),
-            Triple("Groq", "https://api.groq.com/openai/v1", "llama-3.3-70b-versatile"),
-            Triple("Lokal", "http://127.0.0.1:8080/v1", "qwen2.5-3b")
-        )
-        presets.forEachIndexed { i, (label, url, model) ->
-            val b = Button(this).apply {
-                text = label
-                isAllCaps = false
-                textSize = 12f
-                setTypeface(null, Typeface.BOLD)
-                setTextColor(colTextPrimary)
-                background = createLiquidGlassDrawable(Color.parseColor("#331E293B"), 10f)
-                setOnClickListener {
-                    etBaseUrl.setText(url)
-                    etModelId.setText(model)
-                    Toast.makeText(this@MainActivity, "Preset $label diterapkan", Toast.LENGTH_SHORT).show()
-                }
-            }
-            presetRow.addView(b, LinearLayout.LayoutParams(0, dp(40), 1f).apply {
-                if (i < presets.lastIndex) marginEnd = dp(6)
-            })
-        }
-        aiCard.addView(presetRow)
-
-        etBaseUrl = makeGlassInput("Base URL (https://.../v1)", UniversalAiService.getBaseUrl(this))
-        etApiKey = makeGlassInput("API Key (sk-...)", UniversalAiService.getApiKey(this)).apply {
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-        }
-        etModelId = makeGlassInput("Model ID", UniversalAiService.getModelId(this))
-
-        aiCard.addView(etBaseUrl, marginTopParams(dp(10)))
-        aiCard.addView(etApiKey, marginTopParams(dp(10)))
-        aiCard.addView(etModelId, marginTopParams(dp(10)))
-
-        val btnSaveAi = makeGlassButton("Simpan Pengaturan AI", colBlueAccent).apply {
-            setOnClickListener {
-                UniversalAiService.saveConfig(
-                    this@MainActivity,
-                    etBaseUrl.text.toString(),
-                    etApiKey.text.toString(),
-                    etModelId.text.toString(),
-                    spinnerGame.selectedItem.toString()
-                )
-                refreshAiBadges()
-                Toast.makeText(this@MainActivity, "Konfigurasi AI disimpan!", Toast.LENGTH_SHORT).show()
-            }
-        }
-        aiCard.addView(btnSaveAi, marginTopParams(dp(14)))
-        container.addView(aiCard)
-
-        return scroll
-    }
-
-    private fun switchTab(index: Int, animate: Boolean = true) {
-        currentTab = index
-        pageStudio.visibility = if (index == 0) View.VISIBLE else View.GONE
-        pageGallery.visibility = if (index == 1) View.VISIBLE else View.GONE
-        pageAi.visibility = if (index == 2) View.VISIBLE else View.GONE
-
-        if (index == 1) loadSavedClips()
-
-        navTabLabels.forEachIndexed { idx, tv ->
-            tv.setTextColor(if (idx == index) colTextPrimary else colTextMuted)
-        }
-
-        sidebarItemViews.forEachIndexed { idx, row ->
-            row.background = if (idx == index) {
-                createLiquidGlassDrawable(
-                    fillColor = Color.parseColor("#3338BDF8"),
-                    cornerRadiusDp = 14f,
-                    topRimColor = Color.parseColor("#77FFFFFF"),
-                    bottomRimColor = Color.parseColor("#3338BDF8")
-                )
-            } else {
-                null
-            }
-        }
-
-        // Animasi kapsul Liquid Glass meluncur ke tab terpilih
-        if (navTabViews.isNotEmpty()) {
-            navTabViews[index].post {
-                val targetView = navTabViews[index]
-                val targetX = targetView.x
-                val targetW = targetView.width
-                val lp = navPillIndicator.layoutParams
-                if (lp.width != targetW && targetW > 0) {
-                    lp.width = targetW
-                    navPillIndicator.layoutParams = lp
-                }
-                if (animate) {
-                    navPillIndicator.animate()
-                        .x(targetX)
-                        .setDuration(280L)
-                        .setInterpolator(OvershootInterpolator(0.95f))
-                        .start()
-                } else {
-                    navPillIndicator.x = targetX
-                }
-            }
-        }
-    }
-
-    private fun toggleSidebar(open: Boolean) {
-        if (isSidebarOpen == open) return
-        isSidebarOpen = open
-        val offscreenX = -dp(300).toFloat()
-
-        if (open) {
-            sidebarOverlay.visibility = View.VISIBLE
-            sidebarPanel.visibility = View.VISIBLE
-            sidebarOverlay.animate().alpha(1f).setDuration(220L).start()
-            sidebarPanel.animate()
-                .translationX(0f)
-                .setDuration(260L)
-                .setInterpolator(DecelerateInterpolator())
-                .start()
-        } else {
-            sidebarOverlay.animate().alpha(0f).setDuration(200L).withEndAction {
-                sidebarOverlay.visibility = View.GONE
-            }.start()
-            sidebarPanel.animate()
-                .translationX(offscreenX)
-                .setDuration(220L)
-                .setInterpolator(DecelerateInterpolator())
-                .withEndAction {
-                    sidebarPanel.visibility = View.GONE
-                }.start()
-        }
-    }
-
-    private fun refreshAiBadges() {
-        val url = UniversalAiService.getBaseUrl(this)
-        val key = UniversalAiService.getApiKey(this)
-        val model = UniversalAiService.getModelId(this)
-        val isLocal = url.contains("127.0.0.1") || url.contains("localhost")
-
-        if (key.isBlank() && !isLocal) {
-            tvAiBadge.text = "● Offline"
-            tvSidebarAiStatus.text = "Mode Mesin: Offline Audio Peak\nIsi API Key di tab Mesin AI untuk hook otomatis."
-        } else {
-            val tag = if (isLocal) "Lokal AI" else "AI Aktif"
-            tvAiBadge.text = "⚡ $tag"
-            tvSidebarAiStatus.text = "Mode Mesin: $tag\nModel: $model"
-        }
-    }
-
-    private fun runAnalysis() {
-        val uri = selectedVideoUri
-        if (uri == null) {
-            Toast.makeText(this, "Pilih video gameplay dulu!", Toast.LENGTH_SHORT).show()
-            return
-        }
-
-        UniversalAiService.saveConfig(
-            this,
-            etBaseUrl.text.toString(),
-            etApiKey.text.toString(),
-            etModelId.text.toString(),
-            spinnerGame.selectedItem.toString()
-        )
-        refreshAiBadges()
-
-        val durationSec = durationOptions[spinnerDuration.selectedItemPosition]
-        clipsContainer.removeAllViews()
-        progressBar.visibility = View.VISIBLE
-        progressBar.isIndeterminate = true
-        tvStatus.text = "Memindai gelombang suara gameplay & meminta saran AI..."
-
-        lifecycleScope.launch {
-            try {
-                val result = withContext(Dispatchers.IO) {
-                    val audioCandidates = AudioHighlightDetector.detectHighlights(
-                        context = this@MainActivity,
-                        videoUri = uri,
-                        clipDurationSec = durationSec,
-                        maxClips = 4
-                    )
-                    UniversalAiService.refineWithAi(this@MainActivity, audioCandidates)
-                }
-
-                progressBar.isIndeterminate = false
-                progressBar.visibility = View.GONE
-                tvStatus.text = "Selesai: ${result.statusNote}"
-                renderClipCards(uri, result.segments)
-            } catch (e: Exception) {
-                progressBar.isIndeterminate = false
-                progressBar.visibility = View.GONE
-                tvStatus.text = "Error analisis: ${e.message}"
-            }
-        }
-    }
-
-    private fun renderClipCards(videoUri: Uri, segments: List<HighlightSegment>) {
-        clipsContainer.removeAllViews()
-        segments.forEachIndexed { index, seg ->
-            val card = makeGlassCard(colCardGlass)
-
-            val titleTv = TextView(this).apply {
-                text = "#${index + 1} ${seg.title}  •  Skor ${seg.score}"
-                textSize = 15f
-                setTypeface(null, Typeface.BOLD)
-                setTextColor(colTextPrimary)
-            }
-            val timeTv = TextView(this).apply {
-                val startStr = UniversalAiService.formatTime(seg.startMs)
-                val endStr = UniversalAiService.formatTime(seg.endMs)
-                text = "$startStr - $endStr  |  ${seg.reason}"
-                textSize = 12f
-                setTextColor(colTextMuted)
-                setPadding(0, dp(4), 0, dp(10))
-            }
-
-            val btnExport = makeGlassButton("Render 9:16 & Simpan ke Galeri", colGreenAccent).apply {
-                setOnClickListener { exportSingleClip(videoUri, seg, this) }
-            }
-
-            card.addView(titleTv)
-            card.addView(timeTv)
-            card.addView(btnExport)
-            clipsContainer.addView(card, marginTopParams(dp(10)))
-        }
-    }
-
-    private fun exportSingleClip(videoUri: Uri, seg: HighlightSegment, triggerBtn: Button) {
-        triggerBtn.isEnabled = false
-        triggerBtn.text = "Merender 0%..."
-        progressBar.visibility = View.VISIBLE
-        progressBar.isIndeterminate = false
-        progressBar.progress = 0
-        tvStatus.text = "Merender '${seg.title}' ke format vertikal 9:16..."
-
-        lifecycleScope.launch {
-            try {
-                val savedPath = VideoClipperEngine.exportVerticalClip(
-                    context = this@MainActivity,
-                    sourceUri = videoUri,
-                    startMs = seg.startMs,
-                    endMs = seg.endMs,
-                    outputFileName = seg.title,
-                    onProgress = { pct ->
-                        runOnUiThread {
-                            progressBar.progress = pct
-                            triggerBtn.text = "Merender $pct%..."
-                        }
-                    }
-                )
-                progressBar.visibility = View.GONE
-                triggerBtn.isEnabled = true
-                triggerBtn.text = "Tersimpan di Galeri ✓"
-                tvStatus.text = "Berhasil disimpan ke: $savedPath"
-                Toast.makeText(this@MainActivity, "Tersimpan di $savedPath", Toast.LENGTH_LONG).show()
-            } catch (e: Exception) {
-                progressBar.visibility = View.GONE
-                triggerBtn.isEnabled = true
-                triggerBtn.text = "Coba Render Ulang"
-                tvStatus.text = "Gagal render: ${e.message}"
-            }
-        }
-    }
-
-    private fun loadSavedClips() {
-        savedClipsContainer.removeAllViews()
-        lifecycleScope.launch {
-            val items = withContext(Dispatchers.IO) {
-                val list = mutableListOf<Triple<Uri, String, String>>()
-                val projection = arrayOf(
-                    MediaStore.Video.Media._ID,
-                    MediaStore.Video.Media.DISPLAY_NAME,
-                    MediaStore.Video.Media.DURATION,
-                    MediaStore.Video.Media.SIZE
-                )
-                val selection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    "${MediaStore.Video.Media.RELATIVE_PATH} LIKE ?"
-                } else {
-                    "${MediaStore.Video.Media.DATA} LIKE ?"
-                }
-                val args = arrayOf("%GameClipper%")
-                contentResolver.query(
-                    MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
-                    projection,
-                    selection,
-                    args,
-                    "${MediaStore.Video.Media.DATE_ADDED} DESC"
-                )?.use { cursor ->
-                    val idCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media._ID)
-                    val nameCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DISPLAY_NAME)
-                    val durCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DURATION)
-                    val sizeCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.SIZE)
-                    while (cursor.moveToNext()) {
-                        val id = cursor.getLong(idCol)
-                        val name = cursor.getString(nameCol) ?: "clip.mp4"
-                        val durMs = cursor.getLong(durCol)
-                        val sizeMb = cursor.getLong(sizeCol) / (1024.0 * 1024.0)
-                        val uri = ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, id)
-                        val meta = String.format(Locale.US, "Durasi %s • %.1f MB", UniversalAiService.formatTime(durMs), sizeMb)
-                        list.add(Triple(uri, name, meta))
-                    }
-                }
-                list
-            }
-
-            if (items.isEmpty()) {
-                val emptyCard = makeGlassCard(colCardGlass)
-                emptyCard.addView(TextView(this@MainActivity).apply {
-                    text = "Belum ada klip yang dirender. Potong video dulu di tab Studio!"
-                    textSize = 13f
-                    setTextColor(colTextMuted)
-                })
-                savedClipsContainer.addView(emptyCard)
-                return@launch
-            }
-
-            for ((uri, name, meta) in items) {
-                val card = makeGlassCard(colCardGlass)
-                card.addView(TextView(this@MainActivity).apply {
-                    text = name
-                    textSize = 14f
-                    setTypeface(null, Typeface.BOLD)
-                    setTextColor(colTextPrimary)
-                })
-                card.addView(TextView(this@MainActivity).apply {
-                    text = meta
-                    textSize = 12f
-                    setTextColor(colTextMuted)
-                    setPadding(0, dp(3), 0, dp(10))
-                })
-
-                val actionRow = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL }
-                val btnPlay = makeGlassButton("▶ Putar", colBlueAccent).apply {
-                    setOnClickListener {
-                        val intent = Intent(Intent.ACTION_VIEW).apply {
-                            setDataAndType(uri, "video/mp4")
-                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                        }
-                        startActivity(Intent.createChooser(intent, "Putar Klip"))
-                    }
-                }
-                val btnShare = makeGlassButton("Bagikan", Color.parseColor("#1E293B")).apply {
-                    setOnClickListener {
-                        val intent = Intent(Intent.ACTION_SEND).apply {
-                            type = "video/mp4"
-                            putExtra(Intent.EXTRA_STREAM, uri)
-                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                        }
-                        startActivity(Intent.createChooser(intent, "Bagikan ke TikTok / Sosmed"))
-                    }
-                }
-                actionRow.addView(btnPlay, LinearLayout.LayoutParams(0, dp(40), 1f).apply { marginEnd = dp(8) })
-                actionRow.addView(btnShare, LinearLayout.LayoutParams(0, dp(40), 1f))
-                card.addView(actionRow)
-                savedClipsContainer.addView(card, marginTopParams(dp(10)))
-            }
-        }
-    }
-
-    private fun createDarkSpinnerAdapter(items: List<String>): ArrayAdapter<String> {
-        return object : ArrayAdapter<String>(this, android.R.layout.simple_spinner_item, items) {
-            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
-                val v = super.getView(position, convertView, parent) as TextView
-                v.setTextColor(colTextPrimary)
-                v.textSize = 13f
-                return v
-            }
-
-            override fun getDropDownView(position: Int, convertView: View?, parent: ViewGroup): View {
-                val v = super.getDropDownView(position, convertView, parent) as TextView
-                v.setBackgroundColor(Color.parseColor("#0D1320"))
-                v.setTextColor(colTextPrimary)
-                v.setPadding(dp(14), dp(12), dp(14), dp(12))
-                return v
-            }
-        }.apply {
-            setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
-        }
-    }
-
-    private fun createLiquidGlassDrawable(
-        fillColor: Int,
-        cornerRadiusDp: Float,
-        topRimColor: Int = Color.parseColor("#4DFFFFFF"),
-        bottomRimColor: Int = Color.parseColor("#1F38BDF8")
-    ): LayerDrawable {
-        val radiusPx = dp(cornerRadiusDp.toInt()).toFloat()
-
-        val baseGlass = GradientDrawable().apply {
-            setColor(fillColor)
-            cornerRadius = radiusPx
-        }
-
-        val specularSheen = GradientDrawable(
-            GradientDrawable.Orientation.TOP_BOTTOM,
-            intArrayOf(
-                Color.parseColor("#1FFFFFFF"),
-                Color.parseColor("#0538BDF8"),
-                Color.parseColor("#0DFFFFFF")
-            )
-        ).apply {
-            cornerRadius = radiusPx
-            setStroke(dp(1), topRimColor)
-        }
-
-        val innerRim = GradientDrawable().apply {
-            setColor(Color.TRANSPARENT)
-            cornerRadius = radiusPx
-            setStroke(dp(1), bottomRimColor)
-        }
-
-        return LayerDrawable(arrayOf(baseGlass, specularSheen, innerRim))
-    }
-
-    private fun makeGlassCard(bgColor: Int): LinearLayout = LinearLayout(this).apply {
-        orientation = LinearLayout.VERTICAL
-        setPadding(dp(16), dp(16), dp(16), dp(16))
-        background = createLiquidGlassDrawable(bgColor, 18f)
-    }
-
-    private fun makeGlassButton(label: String, tintColor: Int): Button = Button(this).apply {
-        text = label
-        isAllCaps = false
-        setTextColor(Color.WHITE)
-        setTypeface(null, Typeface.BOLD)
-        background = createLiquidGlassDrawable(
-            fillColor = tintColor,
-            cornerRadiusDp = 12f,
-            topRimColor = Color.parseColor("#66FFFFFF"),
-            bottomRimColor = Color.parseColor("#22000000")
-        )
-    }
-
-    private fun makeGlassInput(hintText: String, initialValue: String): EditText = EditText(this).apply {
-        hint = hintText
-        setText(initialValue)
-        setTextColor(colTextPrimary)
-        setHintTextColor(Color.parseColor("#64748B"))
-        textSize = 13f
-        setPadding(dp(14), dp(12), dp(14), dp(12))
-        background = createLiquidGlassDrawable(
-            fillColor = Color.parseColor("#CC070B13"),
-            cornerRadiusDp = 12f,
-            topRimColor = Color.parseColor("#33FFFFFF"),
-            bottomRimColor = Color.parseColor("#1838BDF8")
-        )
-    }
-
-    private fun marginTopParams(topPx: Int): LinearLayout.LayoutParams =
-        LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-            topMargin = topPx
-        }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    private fun glass(radius: Int, fill: String = "#14FFFFFF", stroke: String = "#26FFFFFF") =
+        GradientDrawable().apply {
+            setColor(Color.parseColor(fill))
+            cornerRadius = dp(radius).toFloat()
+            setStroke(dp(1), Color.parseColor(stroke))
+        }
+
+    private fun label(text: String, size: Float = 14f, color: Int = Color.WHITE, bold: Boolean = false) =
+        TextView(this).apply {
+            this.text = text
+            textSize = size
+            setTextColor(color)
+            if (bold) typeface = Typeface.DEFAULT_BOLD
+        }
+
+    private fun button(text: String, primary: Boolean = false, onClick: () -> Unit) =
+        label(text, 14f, if (primary) obsidian else Color.WHITE, true).apply {
+            gravity = Gravity.CENTER
+            minHeight = dp(46)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = if (primary) glass(16, "#4DE1FF", "#80FFFFFF") else glass(16)
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { onClick() }
+        }
+
+    private fun input(hintText: String, value: String, multi: Boolean = false) = EditText(this).apply {
+        hint = hintText
+        setText(value)
+        setTextColor(Color.WHITE)
+        setHintTextColor(muted)
+        textSize = 14f
+        background = glass(14)
+        setPadding(dp(14), dp(12), dp(14), dp(12))
+        if (multi) {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+                InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            minLines = 3
+            gravity = Gravity.TOP
+        } else {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        }
+    }
+
+    private fun column() = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+    private fun LinearLayout.add(view: View, top: Int = 10) {
+        addView(view, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(top) })
+    }
+
+    private fun row(vararg views: View) = LinearLayout(this).apply {
+        views.forEachIndexed { index, view ->
+            addView(view, LinearLayout.LayoutParams(0, -2, 1f).apply { if (index > 0) marginStart = dp(8) })
+        }
+    }
+
+    private fun chips(options: List<String>, selected: Int, onSelect: (Int) -> Unit): LinearLayout {
+        val views = mutableListOf<TextView>()
+        fun paint(active: Int) {
+            views.forEachIndexed { i, v ->
+                v.background = if (i == active) glass(14, "#334DE1FF", "#4DE1FF") else glass(14)
+            }
+        }
+        options.forEachIndexed { index, option ->
+            views.add(button(option) {
+                if (!busy) {
+                    paint(index)
+                    onSelect(index)
+                }
+            })
+        }
+        paint(selected)
+        return row(*views.toTypedArray())
+    }
+
+    private fun page(content: LinearLayout) = ScrollView(this).apply {
+        clipToPadding = false
+        isVerticalScrollBarEnabled = false
+        addView(content, ViewGroup.LayoutParams(-1, -2))
+    }
+
+    private fun buildUi() {
+        val root = FrameLayout(this).apply { setBackgroundColor(obsidian) }
+        pages = listOf(page(studioPage()), page(savedPage()), page(enginePage()))
+        pages.forEach { root.addView(it, FrameLayout.LayoutParams(-1, -1)) }
+
+        val topBar = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            background = glass(24, "#CC111620")
+            setPadding(dp(8), dp(6), dp(12), dp(6))
+        }
+        val menu = label("☰", 22f).apply {
+            gravity = Gravity.CENTER
+            contentDescription = "Menu"
+            setOnClickListener { openSidebar() }
+        }
+        topBar.addView(menu, LinearLayout.LayoutParams(dp(44), dp(44)))
+        topBar.addView(label("DMSdev Clipper", 17f, bold = true), LinearLayout.LayoutParams(0, -2, 1f))
+        badge = label("", 11f, accent, true).apply {
+            background = glass(12)
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+        }
+        topBar.addView(badge)
+        root.addView(topBar, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
+
+        navBar = FrameLayout(this).apply { background = glass(32, "#E6111620") }
+        indicator = View(this).apply { background = glass(26, "#334DE1FF", "#664DE1FF") }
+        navBar.addView(indicator, FrameLayout.LayoutParams(0, dp(52), Gravity.CENTER_VERTICAL))
+        navItems = tabNames.mapIndexed { index, name ->
+            label(name, 13f, muted, true).apply {
+                gravity = Gravity.CENTER
+                setOnClickListener { selectTab(index) }
+            }
+        }
+        val navRow = LinearLayout(this)
+        navItems.forEach { navRow.addView(it, LinearLayout.LayoutParams(0, -1, 1f)) }
+        navBar.addView(navRow, FrameLayout.LayoutParams(-1, -1))
+        root.addView(navBar, FrameLayout.LayoutParams(-1, dp(64), Gravity.BOTTOM))
+        navBar.addOnLayoutChangeListener { _, left, _, right, _, _, _, _, _ ->
+            val width = (right - left) / 3
+            indicator.post {
+                indicator.layoutParams = indicator.layoutParams.apply { this.width = width - dp(12) }
+                indicator.translationX = (currentTab * width + dp(6)).toFloat()
+            }
+        }
+
+        scrim = View(this).apply {
+            setBackgroundColor(Color.parseColor("#99000000"))
+            visibility = View.GONE
+            setOnClickListener { closeSidebar() }
+        }
+        root.addView(scrim, FrameLayout.LayoutParams(-1, -1))
+        sidebar = column().apply {
+            background = glass(28, "#F2111620")
+            isClickable = true
+            visibility = View.GONE
+        }
+        sidebar.add(label("DMSdev", 24f, accent, true))
+        sidebar.add(label("Game Clipper", 13f, muted), 0)
+        tabNames.forEachIndexed { index, name ->
+            sidebar.add(button(name) {
+                selectTab(index)
+                closeSidebar()
+            }, 16)
+        }
+        root.addView(sidebar, FrameLayout.LayoutParams(dp(270), -1, Gravity.START))
+
+        ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
+            val bars = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            val ime = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+            topBar.layoutParams = (topBar.layoutParams as FrameLayout.LayoutParams).apply {
+                setMargins(dp(12) + bars.left, bars.top + dp(8), dp(12) + bars.right, 0)
+            }
+            navBar.layoutParams = (navBar.layoutParams as FrameLayout.LayoutParams).apply {
+                setMargins(dp(16) + bars.left, 0, dp(16) + bars.right, bars.bottom + dp(10))
+            }
+            pages.forEach {
+                it.setPadding(
+                    dp(16) + bars.left,
+                    bars.top + dp(78),
+                    dp(16) + bars.right,
+                    maxOf(bars.bottom + dp(96), ime + dp(16))
+                )
+            }
+            sidebar.setPadding(dp(20), bars.top + dp(20), dp(20), bars.bottom + dp(20))
+            insets
+        }
+        setContentView(root)
+    }
+
+    private fun studioPage(): LinearLayout {
+        val content = column()
+        content.add(label("Studio", 26f, bold = true), 0)
+        videoLabel = label("Belum ada video", 13f, muted)
+        content.add(videoLabel)
+        content.add(button("Pilih Video Galeri") {
+            if (!busy) picker.launch(arrayOf("video/*"))
+        })
+
+        val games = listOf("Mobile Legends", "Free Fire", "PUBG Mobile", "Honor of Kings")
+        val gameNames = listOf("MLBB", "FF", "PUBGM", "HoK")
+        content.add(label("Game", 13f, muted), 16)
+        content.add(chips(gameNames, games.indexOf(ai.gameName).coerceAtLeast(0)) { ai.gameName = games[it] }, 6)
+
+        val durations = listOf(15, 30, 45)
+        content.add(label("Durasi klip", 13f, muted), 16)
+        content.add(chips(durations.map { "$it detik" }, 1) { clipDurationSec = durations[it] }, 6)
+
+        content.add(label("Watermark", 13f, muted), 16)
+        watermarkInput = input("@channelmu", ai.watermarkText)
+        content.add(watermarkInput, 6)
+
+        content.add(button("Analisis Momen (Audio + AI)", true) { analyze() }, 18)
+        content.add(button("Render Semua Klip") { renderClips(segments.toList()) })
+        progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            visibility = View.GONE
+        }
+        content.add(progressBar)
+        statusText = label("Pilih video untuk mulai", 13f, muted)
+        content.add(statusText)
+        clipContainer = column()
+        content.add(clipContainer)
+        return content
+    }
+
+    private fun savedPage(): LinearLayout {
+        val content = column()
+        content.add(label("Klip Tersimpan", 26f, bold = true), 0)
+        content.add(button("Muat Ulang") { loadSaved() })
+        savedContainer = column()
+        content.add(savedContainer)
+        return content
+    }
+
+    private fun enginePage(): LinearLayout {
+        val content = column()
+        content.add(label("Mesin AI", 26f, bold = true), 0)
+        val base = input("Base URL", ai.baseUrl)
+        val keys = input("API Key (satu per baris)", ai.apiKey, true)
+        val model = input("Model ID", ai.modelId)
+        fun preset(url: String, id: String) {
+            base.setText(url)
+            model.setText(id)
+        }
+        content.add(
+            row(
+                button("OpenRouter") { preset(UniversalAiService.DEFAULT_BASE_URL, UniversalAiService.DEFAULT_MODEL) },
+                button("Groq") { preset("https://api.groq.com/openai/v1", "llama-3.3-70b-versatile") },
+                button("Lokal") { preset("http://127.0.0.1:11434/v1", "llama3.2") }
+            )
+        )
+        content.add(label("Base URL", 13f, muted), 16)
+        content.add(base, 6)
+        content.add(label("Multi-API Key", 13f, muted), 16)
+        content.add(keys, 6)
+        content.add(label("Model ID", 13f, muted), 16)
+        content.add(model, 6)
+        content.add(button("Simpan", true) {
+            ai.baseUrl = base.text.toString()
+            ai.apiKey = keys.text.toString()
+            ai.modelId = model.text.toString()
+            updateBadge()
+            toast("Tersimpan")
+        }, 18)
+        return content
+    }
+
+    private fun updateBadge() {
+        badge.text = if (ai.isConfigured()) "● AI siap" else "○ Mode lokal"
+    }
+
+    private fun selectTab(index: Int) {
+        currentTab = index
+        pages.forEachIndexed { i, p -> p.visibility = if (i == index) View.VISIBLE else View.GONE }
+        navItems.forEachIndexed { i, item -> item.setTextColor(if (i == index) Color.WHITE else muted) }
+        if (navBar.width > 0) {
+            indicator.animate()
+                .translationX((index * navBar.width / 3 + dp(6)).toFloat())
+                .setDuration(260)
+                .start()
+        }
+        if (index == 1) loadSaved()
+    }
+
+    private fun openSidebar() {
+        scrim.visibility = View.VISIBLE
+        sidebar.visibility = View.VISIBLE
+        sidebar.translationX = -dp(270).toFloat()
+        sidebar.animate().translationX(0f).setDuration(240).withEndAction(null).start()
+        backCallback.isEnabled = true
+    }
+
+    private fun closeSidebar() {
+        backCallback.isEnabled = false
+        sidebar.animate().translationX(-dp(270).toFloat()).setDuration(200).withEndAction {
+            sidebar.visibility = View.GONE
+            scrim.visibility = View.GONE
+        }.start()
+    }
+
+    private fun setBusy(value: Boolean) {
+        busy = value
+        progressBar.visibility = if (value) View.VISIBLE else View.GONE
+        progressBar.progress = 0
+        if (value) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
+    private fun analyze() {
+        val uri = videoUri ?: return toast("Pilih video dulu")
+        if (busy) return toast("Tunggu proses selesai")
+        ai.watermarkText = watermarkInput.text.toString()
+        setBusy(true)
+        statusText.text = "Menganalisis audio..."
+        lifecycleScope.launch {
+            try {
+                val found = detector.detect(uri, clipDurationSec) { percent ->
+                    runOnUiThread {
+                        progressBar.progress = percent
+                        statusText.text = "Menganalisis audio $percent%"
+                    }
+                }
+                statusText.text = "Membuat judul & caption..."
+                val result = ai.enhance(found)
+                segments = result.segments.toMutableList()
+                renderCards()
+                statusText.post { statusText.text = "${segments.size} klip • ${result.message}" }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                statusText.post { statusText.text = "Analisis gagal: ${e.message}" }
+            } finally {
+                setBusy(false)
+            }
+        }
+    }
+
+    private fun renderClips(list: List<HighlightSegment>) {
+        val uri = videoUri ?: return toast("Pilih video dulu")
+        if (list.isEmpty()) return toast("Analisis momen dulu")
+        if (busy) return toast("Tunggu proses selesai")
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            storagePermission.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            return
+        }
+        val watermark = watermarkInput.text.toString().trim()
+        ai.watermarkText = watermark
+        setBusy(true)
+        lifecycleScope.launch {
+            var success = 0
+            var lastError = ""
+            try {
+                list.forEachIndexed { index, segment ->
+                    try {
+                        engine.render(uri, segment, watermark) { percent ->
+                            progressBar.progress = percent
+                            statusText.text = "Render ${index + 1}/${list.size}: $percent%"
+                        }
+                        success++
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        lastError = e.message ?: e.javaClass.simpleName
+                    }
+                }
+                statusText.text = "Selesai: $success/${list.size} klip tersimpan" +
+                    if (lastError.isNotEmpty()) " • Error: $lastError" else ""
+            } finally {
+                setBusy(false)
+            }
+        }
+    }
+
+    private fun shift(index: Int, delta: Long) {
+        if (busy) return toast("Tunggu proses selesai")
+        val segment = segments.getOrNull(index) ?: return
+        val length = segment.endMs - segment.startMs
+        val start = (segment.startMs + delta).coerceIn(0L, maxOf(0L, videoDurationMs - length))
+        segments[index] = segment.copy(startMs = start, endMs = start + length)
+        renderCards()
+    }
+
+    private fun renderCards() {
+        clipContainer.removeAllViews()
+        segments.forEachIndexed { index, segment ->
+            val card = column().apply {
+                background = glass(22)
+                setPadding(dp(16), dp(14), dp(16), dp(16))
+            }
+            card.add(label(segment.title, 17f, bold = true), 0)
+            card.add(label("${time(segment.startMs)} - ${time(segment.endMs)} • Skor ${segment.score}", 13f, accent), 4)
+            card.add(label(segment.reason, 13f, muted), 4)
+            card.add(row(button("-3s") { shift(index, -3000L) }, button("+3s") { shift(index, 3000L) }))
+            card.add(
+                row(
+                    button("Salin Caption") {
+                        val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        clipboard.setPrimaryClip(ClipData.newPlainText("caption", segment.caption))
+                        toast("Caption disalin")
+                    },
+                    button("Render 9:16", true) { renderClips(listOf(segment)) }
+                )
+            )
+            clipContainer.add(card, 12)
+        }
+    }
+
+    private fun querySaved(): List<Pair<Uri, String>> {
+        val modern = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+        @Suppress("DEPRECATION")
+        val column = if (modern) MediaStore.Video.Media.RELATIVE_PATH else MediaStore.Video.Media.DATA
+        val pattern = if (modern) "Movies/GameClipper%" else "%/Movies/GameClipper/%"
+        val result = mutableListOf<Pair<Uri, String>>()
+        contentResolver.query(
+            MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+            arrayOf(MediaStore.Video.Media._ID, MediaStore.Video.Media.DISPLAY_NAME),
+            "$column LIKE ?",
+            arrayOf(pattern),
+            "${MediaStore.Video.Media.DATE_ADDED} DESC"
+        )?.use { cursor ->
+            while (cursor.moveToNext()) {
+                val uri = ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, cursor.getLong(0))
+                val name = cursor.getString(1) ?: "klip.mp4"
+                if (name.endsWith(".mp4", true)) result.add(uri to name)
+            }
+        }
+        return result
+    }
+
+    private fun loadSaved() {
+        lifecycleScope.launch {
+            val items = withContext(Dispatchers.IO) { runCatching { querySaved() }.getOrDefault(emptyList()) }
+            savedContainer.removeAllViews()
+            if (items.isEmpty()) savedContainer.add(label("Belum ada klip tersimpan", 13f, muted))
+            items.forEach { (uri, name) ->
+                val card = column().apply {
+                    background = glass(22)
+                    setPadding(dp(16), dp(14), dp(16), dp(16))
+                }
+                card.add(label(name, 14f, bold = true), 0)
+                card.add(row(button("Putar") { play(uri) }, button("Bagikan") { share(uri) }))
+                savedContainer.add(card, 12)
+            }
+        }
+    }
+
+    private fun play(uri: Uri) {
+        val intent = Intent(Intent.ACTION_VIEW)
+            .setDataAndType(uri, "video/mp4")
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        runCatching { startActivity(intent) }.onFailure { toast("Tidak ada pemutar video") }
+    }
+
+    private fun share(uri: Uri) {
+        val intent = Intent(Intent.ACTION_SEND)
+            .setType("video/mp4")
+            .putExtra(Intent.EXTRA_STREAM, uri)
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        intent.clipData = ClipData.newRawUri("video", uri)
+        startActivity(Intent.createChooser(intent, "Bagikan klip"))
+    }
+
+    private fun time(ms: Long): String {
+        val total = ms / 1000
+        return String.format(Locale.US, "%02d:%02d", total / 60, total % 60)
+    }
+
+    private fun toast(message: String) {
+        Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+    }
 }
