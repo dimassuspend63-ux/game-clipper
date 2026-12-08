@@ -87,6 +87,7 @@ class VideoClipperEngine(private val context: Context) {
             Presentation.createForHeight(1920)
         )
         if (overlays.isNotEmpty()) effects.add(OverlayEffect(overlays))
+        if (!fillZoom && mode == ClipMode.GAME) effects.add(0, androidx.media3.effect.Crop(-0.625f, 0.625f, -1f, 1f))
         val clipping = MediaItem.ClippingConfiguration.Builder()
             .setStartPositionMs(segment.startMs)
             .setEndPositionMs(segment.endMs)
