@@ -41,7 +41,6 @@ import kotlin.coroutines.resumeWithException
 import kotlin.math.ceil
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -53,13 +52,14 @@ class VideoClipperEngine(private val context: Context) {
         source: Uri,
         segment: HighlightSegment,
         watermark: String,
-        fillZoom: Boolean,
+        fillZoom: Boolean = true,
+        mode: ClipMode = ClipMode.GAME,
         onProgress: (Int) -> Unit
     ): Uri {
         val temp = File(context.cacheDir, "clip_${System.currentTimeMillis()}.mp4")
         try {
             onProgress(0)
-            export(source, segment, watermark, fillZoom, temp, onProgress)
+            export(source, segment, watermark, fillZoom, mode, temp, onProgress)
             val saved = withContext(Dispatchers.IO) { save(temp) }
             onProgress(100)
             return saved
@@ -73,133 +73,115 @@ class VideoClipperEngine(private val context: Context) {
         segment: HighlightSegment,
         watermark: String,
         fillZoom: Boolean,
+        mode: ClipMode,
         output: File,
         onProgress: (Int) -> Unit
     ) = withContext(Dispatchers.Main) {
+        val podcast = mode == ClipMode.PODCAST
         val overlays = mutableListOf<TextureOverlay>()
-        if (segment.title.isNotBlank()) overlays.add(overlay(segment.title, 64f, 0.78f))
-        if (watermark.isNotBlank()) overlays.add(overlay(watermark, 42f, -0.82f))
-
-        val videoEffects = mutableListOf<Effect>(
-            Presentation.createForAspectRatio(
-                9f / 16f,
-                if (fillZoom) Presentation.LAYOUT_SCALE_TO_FIT_WITH_CROP else Presentation.LAYOUT_SCALE_TO_FIT
-            ),
+        if (segment.title.isNotBlank()) overlays.add(overlay(segment.title, if (podcast) 52f else 64f, if (podcast) 0.72f else 0.78f, podcast))
+        if (watermark.isNotBlank()) overlays.add(overlay(watermark, 42f, if (podcast) -0.80f else -0.82f, false))
+        val layout = if (fillZoom) Presentation.LAYOUT_SCALE_TO_FIT_WITH_CROP else Presentation.LAYOUT_SCALE_TO_FIT
+        val effects = mutableListOf<Effect>(
+            Presentation.createForAspectRatio(9f / 16f, layout),
             Presentation.createForHeight(1920)
         )
-        if (overlays.isNotEmpty()) videoEffects.add(OverlayEffect(overlays))
-
-        val mediaItem = MediaItem.Builder()
-            .setUri(source)
-            .setClippingConfiguration(
-                MediaItem.ClippingConfiguration.Builder()
-                    .setStartPositionMs(segment.startMs)
-                    .setEndPositionMs(segment.endMs)
-                    .build()
-            )
+        if (overlays.isNotEmpty()) effects.add(OverlayEffect(overlays))
+        val clipping = MediaItem.ClippingConfiguration.Builder()
+            .setStartPositionMs(segment.startMs)
+            .setEndPositionMs(segment.endMs)
             .build()
-        val edited = EditedMediaItem.Builder(mediaItem)
-            .setEffects(Effects(emptyList(), videoEffects))
+        val item = EditedMediaItem.Builder(MediaItem.Builder().setUri(source).setClippingConfiguration(clipping).build())
+            .setEffects(Effects(emptyList(), effects))
             .build()
-
-        var transformer: Transformer? = null
+        val transformer = Transformer.Builder(context)
+            .setVideoMimeType(MimeTypes.VIDEO_H264)
+            .setAudioMimeType(MimeTypes.AUDIO_AAC)
+            .build()
         val poller = launch {
             val holder = ProgressHolder()
-            while (isActive) {
+            while (true) {
                 delay(300)
-                val current = transformer ?: continue
-                if (current.getProgress(holder) == Transformer.PROGRESS_STATE_AVAILABLE) {
+                if (transformer.getProgress(holder) == Transformer.PROGRESS_STATE_AVAILABLE) {
                     onProgress(holder.progress.coerceIn(0, 99))
                 }
             }
         }
         try {
             suspendCancellableCoroutine<Unit> { continuation ->
-                val built = Transformer.Builder(context)
-                    .setVideoMimeType(MimeTypes.VIDEO_H264)
-                    .setAudioMimeType(MimeTypes.AUDIO_AAC)
-                    .addListener(object : Transformer.Listener {
-                        override fun onCompleted(composition: Composition, exportResult: ExportResult) {
-                            if (continuation.isActive) continuation.resume(Unit)
-                        }
+                transformer.addListener(object : Transformer.Listener {
+                    override fun onCompleted(composition: Composition, exportResult: ExportResult) {
+                        if (continuation.isActive) continuation.resume(Unit)
+                    }
 
-                        override fun onError(
-                            composition: Composition,
-                            exportResult: ExportResult,
-                            exportException: ExportException
-                        ) {
-                            if (continuation.isActive) continuation.resumeWithException(exportException)
-                        }
-                    })
-                    .build()
-                transformer = built
-                continuation.invokeOnCancellation { Handler(Looper.getMainLooper()).post { built.cancel() } }
-                built.start(edited, output.absolutePath)
+                    override fun onError(composition: Composition, exportResult: ExportResult, exportException: ExportException) {
+                        if (continuation.isActive) continuation.resumeWithException(exportException)
+                    }
+                })
+                continuation.invokeOnCancellation { Handler(Looper.getMainLooper()).post { transformer.cancel() } }
+                transformer.start(item, output.absolutePath)
             }
         } finally {
             poller.cancel()
         }
     }
 
-    private fun overlay(text: String, size: Float, anchorY: Float): BitmapOverlay {
+    private fun overlay(text: String, size: Float, anchorY: Float, card: Boolean): BitmapOverlay {
+        val paint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = size
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        val width = if (card) 920 else ceil(Layout.getDesiredWidth(text, paint)).toInt().coerceIn(1, 900)
+        val layout = StaticLayout.Builder.obtain(text, 0, text.length, paint, width)
+            .setAlignment(Layout.Alignment.ALIGN_CENTER)
+            .setMaxLines(3)
+            .build()
+        val bitmap = Bitmap.createBitmap(width + 80, layout.height + 56, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(190, 5, 7, 11) }
+        val radius = if (card) 24f else 48f
+        canvas.drawRoundRect(RectF(0f, 0f, bitmap.width.toFloat(), bitmap.height.toFloat()), radius, radius, fill)
+        if (card) {
+            fill.color = Color.parseColor("#22D3EE")
+            canvas.drawRect(40f, bitmap.height - 14f, bitmap.width - 40f, bitmap.height - 6f, fill)
+        }
+        canvas.translate(40f, 28f)
+        layout.draw(canvas)
         val settings = StaticOverlaySettings.Builder()
             .setBackgroundFrameAnchor(0f, anchorY)
             .setOverlayFrameAnchor(0f, 0f)
             .build()
-        return BitmapOverlay.createStaticBitmapOverlay(textBitmap(text, size), settings)
-    }
-
-    private fun textBitmap(text: String, size: Float): Bitmap {
-        val paint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.WHITE
-            textSize = size
-            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-        }
-        val maxWidth = 900
-        val textWidth = ceil(Layout.getDesiredWidth(text, paint)).toInt().coerceIn(1, maxWidth)
-        val layout = StaticLayout.Builder.obtain(text, 0, text.length, paint, textWidth)
-            .setAlignment(Layout.Alignment.ALIGN_CENTER)
-            .setMaxLines(3)
-            .build()
-        val padX = 40
-        val padY = 24
-        val bitmap = Bitmap.createBitmap(textWidth + padX * 2, layout.height + padY * 2, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(bitmap)
-        val background = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(180, 5, 7, 11) }
-        canvas.drawRoundRect(RectF(0f, 0f, bitmap.width.toFloat(), bitmap.height.toFloat()), 44f, 44f, background)
-        canvas.translate(padX.toFloat(), padY.toFloat())
-        layout.draw(canvas)
-        return bitmap
+        return BitmapOverlay.createStaticBitmapOverlay(bitmap, settings)
     }
 
     private fun save(file: File): Uri {
         val resolver = context.contentResolver
+        val modern = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
         val name = "GameClip_${System.currentTimeMillis()}.mp4"
         val values = ContentValues().apply {
             put(MediaStore.Video.Media.DISPLAY_NAME, name)
             put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            values.put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/GameClipper")
+        var path = ""
+        if (modern) {
+            values.put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/GameClipper")
             values.put(MediaStore.Video.Media.IS_PENDING, 1)
         } else {
             @Suppress("DEPRECATION")
             val folder = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES), "GameClipper")
-            check(folder.exists() || folder.mkdirs()) { "Folder galeri tidak bisa dibuat" }
+            check(folder.exists() || folder.mkdirs()) { "Folder galeri gagal dibuat" }
+            path = File(folder, name).absolutePath
             @Suppress("DEPRECATION")
-            values.put(MediaStore.Video.Media.DATA, File(folder, name).absolutePath)
+            values.put(MediaStore.Video.Media.DATA, path)
         }
-        val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
-            ?: error("Gagal membuat file di galeri")
+        val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values) ?: error("Gagal membuat file")
         try {
-            val stream = resolver.openOutputStream(uri) ?: error("Gagal menulis ke galeri")
+            val stream = resolver.openOutputStream(uri) ?: error("Gagal menulis file")
             stream.use { out -> file.inputStream().use { it.copyTo(out) } }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val done = ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }
-                resolver.update(uri, done, null, null)
+            if (modern) {
+                resolver.update(uri, ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }, null, null)
             } else {
-                @Suppress("DEPRECATION")
-                val path = values.getAsString(MediaStore.Video.Media.DATA)
                 MediaScannerConnection.scanFile(context, arrayOf(path), arrayOf("video/mp4"), null)
             }
         } catch (e: Exception) {
