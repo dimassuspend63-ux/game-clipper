@@ -55,6 +55,8 @@ class MainActivity : AppCompatActivity() {
     private var videoUri: Uri? = null
     private var videoDurationMs = 0L
     private var clipDurationSec = 30
+    private var maxClips = 3
+    private var fillZoom = true
     private var busy = false
     private var segments = mutableListOf<HighlightSegment>()
     private var currentTab = 0
@@ -246,13 +248,13 @@ class MainActivity : AppCompatActivity() {
         }
 
         scrim = View(this).apply {
-            setBackgroundColor(Color.parseColor("#99000000"))
+            setBackgroundColor(Color.parseColor("#E0020409"))
             visibility = View.GONE
             setOnClickListener { closeSidebar() }
         }
         root.addView(scrim, FrameLayout.LayoutParams(-1, -1))
         sidebar = column().apply {
-            background = glass(28, "#F2111620")
+            background = glass(28, "#F5090E1A", "#4D38BDF8")
             isClickable = true
             visibility = View.GONE
         }
@@ -296,12 +298,24 @@ class MainActivity : AppCompatActivity() {
         content.add(label("Studio", 26f, bold = true), 0)
         videoLabel = label("Belum ada video", 13f, muted)
         content.add(videoLabel)
+        val link = input("Link YouTube / TikTok", "")
+        content.add(link)
+        content.add(
+            row(
+                button("Tempel") {
+                    val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    val clip = clipboard.primaryClip
+                    if (clip != null && clip.itemCount > 0) link.setText(clip.getItemAt(0).coerceToText(this))
+                },
+                button("Unduh & Analisis URL", true) { downloadAndAnalyze(link.text.toString()) }
+            )
+        )
         content.add(button("Pilih Video Galeri") {
             if (!busy) picker.launch(arrayOf("video/*"))
         })
 
-        val games = listOf("Mobile Legends", "Free Fire", "PUBG Mobile", "Honor of Kings")
-        val gameNames = listOf("MLBB", "FF", "PUBGM", "HoK")
+        val games = listOf("Mobile Legends", "Free Fire", "PUBG Mobile", "Honor of Kings", "Umum")
+        val gameNames = listOf("MLBB", "FF", "PUBGM", "HoK", "Umum")
         content.add(label("Game", 13f, muted), 16)
         content.add(chips(gameNames, games.indexOf(ai.gameName).coerceAtLeast(0)) { ai.gameName = games[it] }, 6)
 
@@ -309,6 +323,10 @@ class MainActivity : AppCompatActivity() {
         content.add(label("Durasi klip", 13f, muted), 16)
         content.add(chips(durations.map { "$it detik" }, 1) { clipDurationSec = durations[it] }, 6)
 
+        content.add(label("Jumlah klip", 13f, muted), 16)
+        content.add(chips(listOf("2", "3", "4", "5"), 1) { maxClips = it + 2 }, 6)
+        content.add(label("Mode layar", 13f, muted), 16)
+        content.add(chips(listOf("9:16 Full Zoom", "9:16 Fit"), 0) { fillZoom = it == 0 }, 6)
         content.add(label("Watermark", 13f, muted), 16)
         watermarkInput = input("@channelmu", ai.watermarkText)
         content.add(watermarkInput, 6)
@@ -359,10 +377,15 @@ class MainActivity : AppCompatActivity() {
         content.add(keys, 6)
         content.add(label("Model ID", 13f, muted), 16)
         content.add(model, 6)
+        val prefs = getSharedPreferences("universal_ai", Context.MODE_PRIVATE)
+        val cobalt = input("Cobalt Downloader URL", prefs.getString("cobalt_url", "https://api.cobalt.tools") ?: "")
+        content.add(label("Cobalt Downloader URL", 13f, muted), 16)
+        content.add(cobalt, 6)
         content.add(button("Simpan", true) {
             ai.baseUrl = base.text.toString()
             ai.apiKey = keys.text.toString()
             ai.modelId = model.text.toString()
+            prefs.edit().putString("cobalt_url", cobalt.text.toString().trim()).apply()
             updateBadge()
             toast("Tersimpan")
         }, 18)
@@ -413,6 +436,40 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun downloadAndAnalyze(link: String) {
+        if (busy) return toast("Tunggu proses selesai")
+        if (link.isBlank()) return toast("Tempel link dulu")
+        setBusy(true)
+        statusText.text = "Mencari video..."
+        lifecycleScope.launch {
+            var ready = false
+            try {
+                val (uri, title) = VideoDownloaderService(applicationContext).download(link) { done, total, percent ->
+                    runOnUiThread {
+                        progressBar.progress = percent
+                        val size = if (total > 0) " / ${total / 1048576} MB ($percent%)" else " MB"
+                        statusText.text = "Mengunduh ${done / 1048576}$size"
+                    }
+                }
+                val duration = detector.readDurationMs(uri)
+                check(duration > 0) { "File video tidak terbaca" }
+                videoUri = uri
+                videoDurationMs = duration
+                segments.clear()
+                renderCards()
+                videoLabel.text = "$title • ${time(duration)}"
+                ready = true
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                statusText.post { statusText.text = "Unduh gagal: ${e.message}" }
+            } finally {
+                setBusy(false)
+            }
+            if (ready) analyze()
+        }
+    }
+
     private fun analyze() {
         val uri = videoUri ?: return toast("Pilih video dulu")
         if (busy) return toast("Tunggu proses selesai")
@@ -421,7 +478,7 @@ class MainActivity : AppCompatActivity() {
         statusText.text = "Menganalisis audio..."
         lifecycleScope.launch {
             try {
-                val found = detector.detect(uri, clipDurationSec) { percent ->
+                val found = detector.detect(uri, clipDurationSec, maxClips) { percent ->
                     runOnUiThread {
                         progressBar.progress = percent
                         statusText.text = "Menganalisis audio $percent%"
@@ -462,7 +519,7 @@ class MainActivity : AppCompatActivity() {
             try {
                 list.forEachIndexed { index, segment ->
                     try {
-                        engine.render(uri, segment, watermark) { percent ->
+                        engine.render(uri, segment, watermark, fillZoom) { percent ->
                             progressBar.progress = percent
                             statusText.text = "Render ${index + 1}/${list.size}: $percent%"
                         }

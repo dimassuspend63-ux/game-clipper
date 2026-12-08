@@ -53,12 +53,13 @@ class VideoClipperEngine(private val context: Context) {
         source: Uri,
         segment: HighlightSegment,
         watermark: String,
+        fillZoom: Boolean,
         onProgress: (Int) -> Unit
     ): Uri {
         val temp = File(context.cacheDir, "clip_${System.currentTimeMillis()}.mp4")
         try {
             onProgress(0)
-            export(source, segment, watermark, temp, onProgress)
+            export(source, segment, watermark, fillZoom, temp, onProgress)
             val saved = withContext(Dispatchers.IO) { save(temp) }
             onProgress(100)
             return saved
@@ -71,6 +72,7 @@ class VideoClipperEngine(private val context: Context) {
         source: Uri,
         segment: HighlightSegment,
         watermark: String,
+        fillZoom: Boolean,
         output: File,
         onProgress: (Int) -> Unit
     ) = withContext(Dispatchers.Main) {
@@ -79,7 +81,10 @@ class VideoClipperEngine(private val context: Context) {
         if (watermark.isNotBlank()) overlays.add(overlay(watermark, 42f, -0.82f))
 
         val videoEffects = mutableListOf<Effect>(
-            Presentation.createForAspectRatio(9f / 16f, Presentation.LAYOUT_SCALE_TO_FIT),
+            Presentation.createForAspectRatio(
+                9f / 16f,
+                if (fillZoom) Presentation.LAYOUT_SCALE_TO_FIT_WITH_CROP else Presentation.LAYOUT_SCALE_TO_FIT
+            ),
             Presentation.createForHeight(1920)
         )
         if (overlays.isNotEmpty()) videoEffects.add(OverlayEffect(overlays))
