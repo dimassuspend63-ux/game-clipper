@@ -78,15 +78,17 @@ class VideoClipperEngine(private val context: Context) {
         onProgress: (Int) -> Unit
     ) = withContext(Dispatchers.Main) {
         val podcast = mode == ClipMode.PODCAST
+        val meme = mode == ClipMode.MEME_EXE
         val overlays = mutableListOf<TextureOverlay>()
-        if (segment.title.isNotBlank()) overlays.add(overlay(segment.title, if (podcast) 52f else 64f, if (podcast) 0.72f else 0.78f, podcast))
-        if (watermark.isNotBlank()) overlays.add(overlay(watermark, 42f, if (podcast) -0.80f else -0.82f, false))
+        if (segment.title.isNotBlank()) overlays.add(if (meme) memeOverlay(segment.title.uppercase(), 72f, 0.76f, Color.YELLOW) else overlay(segment.title, if (podcast) 52f else 64f, if (podcast) 0.72f else 0.78f, podcast))
+        if (watermark.isNotBlank()) overlays.add(if (meme) memeOverlay("$watermark.exe", 44f, -0.82f, Color.WHITE) else overlay(watermark, 42f, if (podcast) -0.80f else -0.82f, false))
         val layout = if (fillZoom) Presentation.LAYOUT_SCALE_TO_FIT_WITH_CROP else Presentation.LAYOUT_SCALE_TO_FIT
         val effects = mutableListOf<Effect>(
             Presentation.createForAspectRatio(9f / 16f, layout),
             Presentation.createForHeight(1920)
         )
         if (overlays.isNotEmpty()) effects.add(OverlayEffect(overlays))
+        if (meme) effects.add(0, androidx.media3.effect.Crop(-0.893f, 0.893f, -0.893f, 0.893f))
         if (!fillZoom && mode == ClipMode.GAME) effects.add(0, androidx.media3.effect.Crop(-0.625f, 0.625f, -1f, 1f))
         val clipping = MediaItem.ClippingConfiguration.Builder()
             .setStartPositionMs(segment.startMs)
@@ -125,6 +127,34 @@ class VideoClipperEngine(private val context: Context) {
         } finally {
             poller.cancel()
         }
+    }
+
+    private fun memeOverlay(text: String, size: Float, anchorY: Float, textColor: Int): BitmapOverlay {
+        val paint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            textSize = size
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        val width = ceil(Layout.getDesiredWidth(text, paint)).toInt().coerceIn(1, 920)
+        val layout = StaticLayout.Builder.obtain(text, 0, text.length, paint, width)
+            .setAlignment(Layout.Alignment.ALIGN_CENTER)
+            .setMaxLines(3)
+            .build()
+        val bitmap = Bitmap.createBitmap(width + 64, layout.height + 48, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        canvas.drawColor(Color.rgb(200, 16, 46))
+        canvas.translate(32f, 24f)
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = size / 6
+        paint.color = Color.BLACK
+        layout.draw(canvas)
+        paint.style = Paint.Style.FILL
+        paint.color = textColor
+        layout.draw(canvas)
+        val settings = StaticOverlaySettings.Builder()
+            .setBackgroundFrameAnchor(0f, anchorY)
+            .setOverlayFrameAnchor(0f, 0f)
+            .build()
+        return BitmapOverlay.createStaticBitmapOverlay(bitmap, settings)
     }
 
     private fun overlay(text: String, size: Float, anchorY: Float, card: Boolean): BitmapOverlay {

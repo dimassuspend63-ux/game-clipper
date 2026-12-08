@@ -256,11 +256,17 @@ class MainActivity : AppCompatActivity() {
         val games = listOf("MLBB", "FF", "PUBGM", "HoK", "Umum")
         val gameRow = chips(games, games.indexOf(ai.gameName).coerceAtLeast(0)) { ai.gameName = games[it] }.first
         val screen = chips(listOf("9:16 Full Zoom", "9:16 Fit/Sedang"), 0) { fill = it == 0 }
-        c.add(chips(listOf("🎮 Clip Game", "🎙️ Podcast"), 0) {
-            mode = if (it == 0) ClipMode.GAME else ClipMode.PODCAST
-            fill = mode == ClipMode.GAME
+        val times = listOf(10, 15, 30, 45)
+        val durations = chips(times.map { "${it}s" }, 2) { duration = times[it] }
+        c.add(chips(listOf("🎮 Game", "😂 Meme / EXE", "🎙️ Podcast"), 0) {
+            mode = listOf(ClipMode.GAME, ClipMode.MEME_EXE, ClipMode.PODCAST)[it]
+            fill = mode != ClipMode.PODCAST
+            if (mode == ClipMode.MEME_EXE) {
+                duration = 15
+                durations.second(1)
+            }
             screen.second(if (fill) 0 else 1)
-            gameRow.visibility = if (mode == ClipMode.GAME) View.VISIBLE else View.GONE
+            gameRow.visibility = if (mode != ClipMode.PODCAST) View.VISIBLE else View.GONE
             segments.clear()
             showCards()
         }.first, 0)
@@ -281,7 +287,7 @@ class MainActivity : AppCompatActivity() {
         c.add(source)
 
         c.add(gameRow)
-        c.add(chips(listOf("15s", "30s", "45s"), 1) { duration = (it + 1) * 15 }.first)
+        c.add(durations.first)
         c.add(text("Jumlah klip", 12f, muted))
         c.add(chips(listOf("2", "3", "4", "5"), 1) { count = it + 2 }.first, 4)
         c.add(screen.first)
@@ -314,8 +320,8 @@ class MainActivity : AppCompatActivity() {
         val question = input("Tulis prompt bebas", "", 4)
         val examples = listOf(
             "Ide Hook Viral" to "Beri 5 ide hook viral bahasa Indonesia untuk klip gaming, maks 8 kata.",
-            "Script 15 Detik" to "Buat script pembuka 15 detik yang santai untuk video TikTok gaming.",
-            "Hashtag FYP" to "Sarankan 10 hashtag TikTok untuk konten gaming Indonesia."
+            "Judul Meme .EXE" to "Beri 8 ide judul meme .exe MLBB yang receh, huruf kapital, maks 7 kata.",
+            "Hashtag Gaming" to "Sarankan 10 hashtag TikTok untuk konten gaming Indonesia."
         )
         c.add(row(examples.map { (name, value) -> button(name) { question.setText(value) } }))
         c.add(question)
@@ -359,13 +365,17 @@ class MainActivity : AppCompatActivity() {
         }
         c.add(row(listOf(
             button("OpenRouter") { preset(UniversalAiService.DEFAULT_BASE_URL, UniversalAiService.DEFAULT_MODEL) },
-            button("Groq") { preset("https://api.groq.com/openai/v1", "llama-3.3-70b-versatile") },
-            button("Lokal") { preset("http://127.0.0.1:11434/v1", "llama3.2") }
+            button("Groq") { preset("https://api.groq.com/openai/v1", "openai/gpt-oss-120b") },
+            button("Lokal") { preset("http://127.0.0.1:8080/v1", "qwen2.5-3b") }
         )))
         listOf("Base URL" to base, "Multi-API Key" to keys, "Model ID" to model, "Cobalt URL" to cobalt)
             .forEach { (name, field) ->
                 c.add(text(name, 12f, muted))
                 c.add(field, 4)
+                if (field === model) {
+                    listOf("openrouter/free", "google/gemma-4-31b-it:free", "nvidia/nemotron-3-ultra-550b-a55b:free", "openai/gpt-oss-120b")
+                        .forEach { id -> c.add(button(id) { model.setText(id) }, 6) }
+                }
             }
         val result = text("", 13f, accent)
         fun save() {

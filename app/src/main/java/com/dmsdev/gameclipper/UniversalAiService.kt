@@ -61,12 +61,22 @@ class UniversalAiService(context: Context) {
         throw IllegalStateException(error)
     }
 
+    private fun buildChatEndpoint(rawUrl: String): String {
+        val url = rawUrl.trim().trimEnd('/')
+        return when {
+            url.endsWith("/chat/completions") -> url
+            url.contains("openrouter.ai/api") && !url.contains("/v1") -> "https://openrouter.ai/api/v1/chat/completions"
+            url.contains("api.groq.com") && !url.contains("/openai/v1") -> "https://api.groq.com/openai/v1/chat/completions"
+            else -> "$url/chat/completions"
+        }
+    }
+
     private fun request(key: String, system: String, user: String): String {
         val messages = JSONArray()
             .put(JSONObject().put("role", "system").put("content", system))
             .put(JSONObject().put("role", "user").put("content", user))
         val body = JSONObject().put("model", modelId).put("messages", messages)
-        val connection = URL(baseUrl.trimEnd('/') + "/chat/completions").openConnection() as HttpURLConnection
+        val connection = URL(buildChatEndpoint(baseUrl)).openConnection() as HttpURLConnection
         try {
             connection.requestMethod = "POST"
             connection.connectTimeout = 20_000
@@ -75,7 +85,9 @@ class UniversalAiService(context: Context) {
             connection.setRequestProperty("Content-Type", "application/json")
             if (key.isNotEmpty()) connection.setRequestProperty("Authorization", "Bearer $key")
             connection.outputStream.use { it.write(body.toString().toByteArray()) }
-            check(connection.responseCode in 200..299) { "HTTP ${connection.responseCode}" }
+            check(connection.responseCode in 200..299) {
+                "HTTP ${connection.responseCode} " + connection.errorStream?.bufferedReader()?.use { it.readText() }.orEmpty().take(300)
+            }
             val text = connection.inputStream.bufferedReader().use { it.readText() }
             val content = JSONObject(text).getJSONArray("choices").getJSONObject(0)
                 .getJSONObject("message").getString("content").trim()
@@ -130,13 +142,17 @@ class UniversalAiService(context: Context) {
         mode: ClipMode = ClipMode.GAME,
         customPrompt: String = ""
     ): AiResult {
-        val tags = if (mode == ClipMode.PODCAST) {
+        val tags = if (mode == ClipMode.MEME_EXE) {
+            "#mlbbexe #memegaming #ngakak #fyp"
+        } else if (mode == ClipMode.PODCAST) {
             "#podcast #podcastindonesia #diskusi #fyp"
         } else {
             "#${gameName.lowercase().filter { it.isLetterOrDigit() }} #gaming #fyp"
         }
         val local = segments.map { it.copy(caption = it.caption.ifBlank { "simak sampai habis $tags" }) }
-        val task = if (mode == ClipMode.PODCAST) {
+        val task = if (mode == ClipMode.MEME_EXE) {
+            "Editor video .exe $gameName. Judul meme receh/absurd Indonesia huruf kapital maks 7 kata, contoh gaya PANIK GAK TUH. Caption kocak + #mlbbexe #memegaming #ngakak #fyp."
+        } else if (mode == ClipMode.PODCAST) {
             "Editor klip podcast. Buat judul hook storytelling/edukasi maks 9 kata dan caption + hashtag podcast/diskusi."
         } else {
             "Editor klip game $gameName. Prioritaskan momen aksi terbaik, judul hook viral maks 8 kata, caption + hashtag FYP game."
@@ -159,7 +175,7 @@ class UniversalAiService(context: Context) {
                 val item = clips.getJSONObject(i)
                 val index = item.optInt("index", -1)
                 val old = result.getOrNull(index) ?: continue
-                val limit = if (mode == ClipMode.PODCAST) 9 else 8
+                val limit = if (mode == ClipMode.MEME_EXE) 7 else if (mode == ClipMode.PODCAST) 9 else 8
                 val title = item.optString("title").trim().split(Regex("\\s+")).take(limit).joinToString(" ")
                 result[index] = old.copy(
                     title = title.ifBlank { old.title },

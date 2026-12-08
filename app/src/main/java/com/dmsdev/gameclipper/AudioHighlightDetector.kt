@@ -19,7 +19,7 @@ import kotlinx.coroutines.withContext
 
 data class HighlightSegment(val startMs: Long, val endMs: Long, val score: Int, val title: String, val reason: String, val caption: String)
 
-enum class ClipMode { GAME, PODCAST }
+enum class ClipMode { GAME, PODCAST, MEME_EXE }
 
 class AudioHighlightDetector(private val context: Context) {
 
@@ -45,6 +45,15 @@ class AudioHighlightDetector(private val context: Context) {
             rms.none { it > 0 } -> emptyList()
             mode == ClipMode.GAME -> select(gameScores(rms), duration, clip, count, "Momen Panas", "Lonjakan suara") {
                 it * 1000L - 4000L
+            }
+            mode == ClipMode.MEME_EXE -> {
+                val mean = rms.average()
+                val chaos = DoubleArray(rms.size) { i ->
+                    if (i == 0) return@DoubleArray 0.0
+                    val jump = rms[i] - rms.copyOfRange(max(0, i - 2), i).minOf { it }
+                    if (rms[i] < mean * 1.2 || jump <= mean * 0.3) 0.0 else jump * jump * rms[i]
+                }
+                select(chaos, duration, clip, count, "PANIK GAK TUH", "Ledakan suara mendadak") { it * 1000L - 2000L }
             }
             else -> podcast(rms, duration, clip, count)
         }
@@ -89,9 +98,7 @@ class AudioHighlightDetector(private val context: Context) {
             voiced * stability
         }
         return select(scores, duration, clip, count, "Obrolan Pilihan", "Awal bicara yang stabil") { i ->
-            val target = i * 1000L - 1500L
-            val quiet = (i - 1 downTo max(0, i - 5)).firstOrNull { rms[it] <= threshold }
-            if (quiet == null) target else min(i * 1000L, max(target, quiet * 1000L))
+            i * 1000L - 1500L
         }
     }
 
